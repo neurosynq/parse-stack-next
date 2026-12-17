@@ -78,9 +78,14 @@ module Parse
     attr_accessor :parse_class, :code, :error, :result, :http_status,
                   :request, :headers
     # You can query Parse for counting objects, which may not actually have
-    # results.
+    # results. A failed response always counts 0, however it was built: from
+    # an error body, by {.error_response}, or by marking a parsed response as
+    # failed afterwards (as the client does for a gateway or transport
+    # failure).
     # @return [Integer] the count result from a count query request.
-    attr_reader :count
+    def count
+      error? ? 0 : @count
+    end
 
     # Get the Retry-After header value as seconds.
     # The Retry-After header can be either a number of seconds or an HTTP-date.
@@ -202,10 +207,11 @@ module Parse
         @count = h[COUNT] || @result.count
       else
         @result = h
-        # A single object counts as one result. An error body
-        # (`{"code" => ..., "error" => ...}`) is not a result: counting it as
-        # 1 made a failed count query report one matching row.
-        @count = success? ? 1 : 0
+        # A single object counts as one result. An error body reads as 0
+        # through #count, which checks #error?; the stored value stays 1 so
+        # {.success_entry}, which clears `code` / `error` on an object that
+        # has columns with those names, still counts it.
+        @count = 1
       end
     end
 

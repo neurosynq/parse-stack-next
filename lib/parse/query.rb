@@ -2486,6 +2486,7 @@ module Parse
     # @!visibility private
     def max_results(raw: false, return_pointers: false, on_batch: nil, discard_results: false, raise_on_error: nil, &block)
       raise_on_error = effective_raise_on_error(raise_on_error)
+      @max_results_failed = false
       compiled_query = compile
       batch_size = 100
       results = []
@@ -2509,7 +2510,13 @@ module Parse
         # A failed page ends paging. Under raise_on_error it raises, so a
         # partial result set is never returned as if it were complete.
         raise_find_error!(response, raise_on_error)
-        break if response.error? || response.results.empty?
+        if response.error?
+          # Default mode keeps the rows fetched so far, but marks the set
+          # as partial so #results does not cache it.
+          @max_results_failed = true
+          break
+        end
+        break if response.results.empty?
 
         items = response.results
         items = if raw
@@ -2831,7 +2838,11 @@ module Parse
             @results = items
           end
         else
-          @results = max_results(raw: raw, return_pointers: return_pointers, raise_on_error: raise_on_error)
+          items = max_results(raw: raw, return_pointers: return_pointers, raise_on_error: raise_on_error)
+          # A page failed: return the partial set without caching it, so a
+          # later call (for example with raise_on_error) fetches again.
+          return items if @max_results_failed
+          @results = items
         end
       end
       @results
@@ -6874,7 +6885,8 @@ module Parse
 
           # Fetch all objects for this class in one query
           object_ids = pointers.map(&:id)
-          fetched = klass.all(:objectId.in => object_ids)
+          fetched = klass.all(:objectId.in => object_ids,
+                              raise_on_error: effective_raise_on_error(raise_on_error))
           objects.concat(fetched)
         end
 

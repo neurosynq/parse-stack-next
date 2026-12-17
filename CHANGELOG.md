@@ -30,7 +30,9 @@ recommended.
   instead of returning `[]` or `nil`. When `limit: :max` paging hits a failed
   page, the default mode still returns the rows fetched so far; under
   `raise_on_error` the failure raises, so a partial result set is never
-  returned as if it were complete.
+  returned as if it were complete. A partial or failed result is not cached
+  on the query, so a later call sends a new request. `distinct_objects`
+  passes the option on to the query that fetches the referenced objects.
 - **NEW**: `raise_on_error` is also a query option. `Query#raise_on_error=`
   sets it, and `raise_on_error: true` in a constraints hash sets it rather
   than adding a field constraint, so the model-level shortcuts that take
@@ -47,12 +49,13 @@ recommended.
 
 #### Failed REST counts no longer report one row
 
-- **FIXED**: `Parse::Response` counted an error body as one result, so
-  `Query#count` returned 1 when the count request failed (for example on a
-  class-level permission denial). A failed count now returns 0, or raises
-  under `raise_on_error: true`. The query's internal count flag is also
-  restored when the request raises. A gateway or transport failure, such
-  as a 502 page from a proxy, also returns 0.
+- **FIXED**: `Parse::Response#count` counted an error body as one result,
+  so `Query#count` returned 1 when the count request failed (for example on
+  a class-level permission denial). `Response#count` is now 0 for every
+  failed response, including one built by `Response.error_response` and a
+  gateway or transport failure such as a 502 page from a proxy. A failed
+  count returns 0, or raises under `raise_on_error: true`. The query's
+  internal count flag is also restored when the request raises.
 
 #### Derived aggregations keep their routing
 

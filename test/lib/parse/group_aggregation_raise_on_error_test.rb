@@ -407,7 +407,6 @@ class GroupAggregationRaiseOnErrorTest < Minitest::Test
     response = gateway_failure
     client.define_singleton_method(:find_objects) { |*_a, **_k| response }
     query.define_singleton_method(:client) { client }
-    assert_equal 1, response.count, "precondition: the Response itself still counts 1"
     assert_equal 0, query.count
     err = assert_raises(Parse::Error) { query.count(raise_on_error: true) }
     assert_equal 502, err.code
@@ -452,5 +451,45 @@ class GroupAggregationRaiseOnErrorTest < Minitest::Test
       assert_raises(StandardError) { query.count }
     end
     assert_equal 0, client.calls, "a scoped pipeline must not reach REST /aggregate"
+  end
+
+  def test_failed_page_partial_results_are_not_cached
+    page = Parse::Response.new({ "results" => Array.new(100) { |i| { "objectId" => "id#{i}" } } })
+    query, client = find_query_with(page, error_response, error_response, constraints: { limit: :max })
+    assert_equal 100, query.raw.size, "default mode returns the partial set"
+    err = assert_raises(Parse::Error) { query.raw(raise_on_error: true) }
+    assert_equal 102, err.code
+    assert_equal 3, client.calls, "the partial set was not served from cache"
+  end
+
+  def test_distinct_objects_forwards_raise_on_error_to_the_fetch
+    query, = query_with(empty_response)
+    query.define_singleton_method(:distinct) { |*_a, **_k| [Parse::Pointer.new("Song", "a1")] }
+    captured = nil
+    klass = Object.new
+    klass.define_singleton_method(:all) { |constraints| captured = constraints; [] }
+    Parse::Model.stub(:find_class, klass) do
+      query.distinct_objects(:artist, raise_on_error: true)
+    end
+    assert_equal true, captured[:raise_on_error]
+    query.raise_on_error = true
+    Parse::Model.stub(:find_class, klass) { query.distinct_objects(:artist) }
+    assert_equal true, captured[:raise_on_error], "query-level option reaches the fetch"
+  end
+
+  def test_response_count_is_zero_for_every_failed_response
+    assert_equal 0, Parse::Response.error_response(1, "m").count
+    assert_equal 0, Parse::Response.new({ "code" => 102, "error" => "bad" }).count
+    gateway = Parse::Response.new
+    gateway.code = 502
+    gateway.error = "Bad Gateway"
+    assert_equal 0, gateway.count
+  end
+
+  def test_response_success_entry_with_code_column_counts_one
+    entry = Parse::Response.success_entry({ "objectId" => "a", "code" => "X1", "error" => "none" })
+    assert entry.success?
+    assert_equal 1, entry.count
+    assert_equal 7, Parse::Response.new({ "results" => [1, 2], "count" => 7 }).count
   end
 end
