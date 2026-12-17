@@ -859,12 +859,17 @@ class ACLConstraintsUnitTest < Minitest::Test
       end
     end
 
-    # A caller-supplied stage that smuggles an internal field must NOT flip the
-    # sanction (only the SDK-built portion counts).
-    sneaky = Parse::Query.new("Post").where(title: "x")
-                         .aggregate_from_query([{ "$match" => { "_rperm" => { "$in" => ["x"] } } }])
-    refute sneaky.instance_variable_get(:@allow_internal_fields),
-      "additional_stages must not be able to sanction internal-field references"
+    # A caller-supplied stage that smuggles an internal field is refused
+    # outright: additional_stages are validated without the internal-field
+    # allowance, even when the SDK-built portion holds it.
+    assert_raises(ArgumentError) do
+      Parse::Query.new("Post").where(title: "x")
+                  .aggregate_from_query([{ "$match" => { "_rperm" => { "$in" => ["x"] } } }])
+    end
+    assert_raises(ArgumentError) do
+      Parse::Query.new("Post").readable_by("role:Admin")
+                  .aggregate_from_query([{ "$project" => { "_wperm" => 1 } }])
+    end
 
     puts "✅ aggregate_from_query applies ACL filters and fails closed when scoped"
   end

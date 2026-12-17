@@ -3,10 +3,13 @@
 # fixes (GHSA-pfj7-wv7c-22pr, auth-provider validation bypass on login, and
 # GHSA-37mj-c2wf-cx96 / CVE-2026-33627, TOTP secret leak via /users/me).
 # 9.10.3 added the `enableLiveQueryClassLevelPermissionRoles` option that
-# start-parse.sh enables. 9.10.7 is the current baseline: it fixes
-# GHSA-rq3w-5c6f-p7wr (authData), GHSA-qmg9-m772-5rm7, GHSA-58m4-cqvw-4vgh
-# and GHSA-349r-988w-x3jp.
-FROM parseplatform/parse-server:9.10.7
+# start-parse.sh enables. 9.10.7 fixed GHSA-rq3w-5c6f-p7wr (authData),
+# GHSA-qmg9-m772-5rm7, GHSA-58m4-cqvw-4vgh and GHSA-349r-988w-x3jp.
+# 9.12.0 is the current baseline: it fixes GHSA-9v83-v857-2xf8 (_User
+# authData / sessionToken query oracle), GHSA-r66f-3q22-grc4,
+# GHSA-43rg-r2xr-q686, GHSA-f92h-3w9f-hg55, GHSA-q2gf-q36j-h978 and several
+# event-loop DoS advisories. The image moved from Node 20 to Node 24 in 9.11.0.
+FROM parseplatform/parse-server:9.12.0
 
 # Switch to root to copy and set permissions
 USER root

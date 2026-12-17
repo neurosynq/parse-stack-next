@@ -210,6 +210,18 @@ module Parse
     #  @return [Symbol, String] the read preference for this query.
     attr_reader :table, :session_token
     attr_accessor :key, :cache, :verbose_aggregate, :read_preference
+
+    # @!attribute [rw] raise_on_error
+    #  When true, a failed Parse Server response raises {Parse::Error}
+    #  instead of reading as an empty result. Applies to {#results},
+    #  {#first}, {#all}, {#count} and the aggregation helpers ({#aggregate},
+    #  {#group_by}, {#group_by_date}, {#distinct}, {#count_distinct},
+    #  {#sum}, {#average}, {#min}, {#max}). A helper's own `raise_on_error:`
+    #  argument overrides it. Can be set as a constraint option:
+    #  `Song.query(raise_on_error: true)` or
+    #  `Song.count_distinct(:genre, raise_on_error: true)`.
+    #  @return [Boolean]
+    attr_accessor :raise_on_error
     attr_reader :use_master_key
 
     # We have a special class method to handle field formatting. This turns
@@ -822,6 +834,7 @@ module Parse
       # unless the caller said otherwise.
       @use_master_key = nil
       @verbose_aggregate = false
+      @raise_on_error = false
       @hint = nil
       conditions constraints
     end # initialize
@@ -875,6 +888,10 @@ module Parse
           includes(value)
         elsif expr_sym == :cache
           self.cache = value
+        elsif expr_sym == :raise_on_error
+          # A query option, not a field constraint.
+          # A String "false" (e.g. from a params hash) is false.
+          self.raise_on_error = value == true || value.to_s.strip.casecmp?("true")
         elsif expr_sym == :use_master_key
           self.use_master_key = value
         elsif expr_sym == :session
@@ -2025,7 +2042,9 @@ module Parse
     #   values MongoDB-side via a `$sort` stage after `$group`. Default: nil
     #   (no sort — the caller can `.sort` the returned Array in Ruby).
     # @version 1.8.0
-    def distinct(field, return_pointers: false, mongo_direct: false, order: nil)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def distinct(field, return_pointers: false, mongo_direct: false, order: nil, raise_on_error: nil)
       # Explicit opt-in to direct MongoDB
       if mongo_direct
         return distinct_direct(field, return_pointers: return_pointers, order: order,
@@ -2075,7 +2094,7 @@ module Parse
       end
 
       # Use the Aggregation class to execute
-      aggregation = aggregate(pipeline, verbose: @verbose_aggregate)
+      aggregation = aggregate(pipeline, verbose: @verbose_aggregate, raise_on_error: raise_on_error)
       raw_results = aggregation.raw
 
       # Extract values from the results
@@ -2117,9 +2136,10 @@ module Parse
     # This is equivalent to calling distinct(field, return_pointers: true).
     # @param field [Symbol, String] the field name to get distinct values for
     # @param order [Symbol, nil] forwarded to {#distinct}.
+    # @param raise_on_error [Boolean] forwarded to {#distinct}.
     # @return [Array] array of distinct values, with pointer fields converted to Parse::Pointer objects
-    def distinct_pointers(field, order: nil)
-      distinct(field, return_pointers: true, order: order)
+    def distinct_pointers(field, order: nil, raise_on_error: nil)
+      distinct(field, return_pointers: true, order: order, raise_on_error: raise_on_error)
     end
 
     # Normalize a user-supplied `order:` value for the distinct helpers to a
@@ -2147,7 +2167,11 @@ module Parse
     # @return [Integer] the count result
     # @param mongo_direct [Boolean] if true, queries MongoDB directly bypassing Parse Server.
     #   Requires Parse::MongoDB to be configured. Default: false.
-    def count(mongo_direct: false)
+    # @param raise_on_error [Boolean] if true, a failed Parse Server response
+    #   raises {Parse::Error} instead of returning 0. Applies to both the
+    #   aggregation-backed count and the REST count endpoint. Default: the
+    #   query's {#raise_on_error} setting.
+    def count(mongo_direct: false, raise_on_error: nil)
       # Use direct MongoDB query if requested
       return count_direct if mongo_direct
 
@@ -2174,22 +2198,29 @@ module Parse
         uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
         scoped = distinct_query_is_scoped?
         use_mongo_direct = false
-        if defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+        if scoped
+          # Same fail-closed contract as #aggregate / #aggregate_from_query:
+          # a scoped count must not reach REST /aggregate, which would drop
+          # the scope and count rows the caller cannot read. Checked before
+          # an explicit `mongo_direct: false` (from readable_by and its
+          # siblings), which must not route a scoped count to REST.
+          if defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
+            use_mongo_direct = true
+          else
+            raise_scoped_aggregation_requires_mongo_direct!
+          end
+        elsif defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
           use_mongo_direct = @acl_query_mongo_direct
-        elsif (scoped || has_lookup_stages || uses_internal_fields) &&
+        elsif (has_lookup_stages || uses_internal_fields) &&
               defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
           use_mongo_direct = true
-        elsif scoped
-          # Same fail-closed contract as #aggregate / #aggregate_from_query:
-          # a scoped count must not fall back to REST /aggregate, which
-          # would drop the scope and count rows the caller cannot read.
-          raise_scoped_aggregation_requires_mongo_direct!
         end
 
         # Execute aggregation
         aggregation = Aggregation.new(self, pipeline, verbose: @verbose_aggregate,
                                                       mongo_direct: use_mongo_direct,
-                                                      allow_internal_fields: uses_internal_fields)
+                                                      allow_internal_fields: uses_internal_fields,
+                                                      raise_on_error: raise_on_error)
         response = aggregation.execute!
 
         # Extract count from aggregation result
@@ -2198,16 +2229,34 @@ module Parse
           return 0 if response.nil? || response.empty?
           response.first["count"] || 0
         else
-          return 0 if response.error? || !response.result.is_a?(Array) || response.result.empty?
-          response.result.first["count"] || 0
+          # A failed response was already raised or logged by execute!.
+          return 0 if aggregation.failed?
+          result = aggregation.send(:rest_result_of, response)
+          unless result.is_a?(Array)
+            aggregation.send(:handle_malformed_aggregate_result!, result, "count")
+            return 0
+          end
+          return 0 if result.empty?
+          result.first["count"] || 0
         end
       else
         # Use standard count endpoint for non-aggregation queries
         old_value = @count
         @count = 1
-        res = client.find_objects(@table, compile.as_json, **_opts).count
-        @count = old_value
-        res
+        response = nil
+        begin
+          response = client.find_objects(@table, compile.as_json, **_opts)
+        ensure
+          @count = old_value
+        end
+        if response.error?
+          raise Parse::Error.new(response.code, response.error) if effective_raise_on_error(raise_on_error)
+          # Checked here rather than relying on Response#count: a gateway
+          # or transport failure is marked as an error only after the body
+          # was parsed, so its count may still read as 1.
+          return 0
+        end
+        response.count
       end
     end
 
@@ -2223,7 +2272,9 @@ module Parse
     #  query.count_distinct(:artist)
     # @return [Integer] the count of distinct values
     # @note This feature requires MongoDB aggregation pipeline support in Parse Server.
-    def count_distinct(field)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def count_distinct(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `count_distinct`."
       end
@@ -2251,7 +2302,8 @@ module Parse
       # Use the Aggregation class to execute
       # The aggregate method will automatically handle where conditions,
       # and the query's order / skip / limit pick the rows before `$group`.
-      aggregation = aggregate(pipeline, verbose: @verbose_aggregate, window_before_pipeline: true)
+      aggregation = aggregate(pipeline, verbose: @verbose_aggregate, window_before_pipeline: true,
+                                        raise_on_error: raise_on_error)
       raw_results = aggregation.raw
 
       # Extract the count from the response
@@ -2433,7 +2485,9 @@ module Parse
     # max_results is used to iterate through as many API requests as possible using
     # :skip and :limit paramter.
     # @!visibility private
-    def max_results(raw: false, return_pointers: false, on_batch: nil, discard_results: false, &block)
+    def max_results(raw: false, return_pointers: false, on_batch: nil, discard_results: false, raise_on_error: nil, &block)
+      raise_on_error = effective_raise_on_error(raise_on_error)
+      @max_results_failed = false
       compiled_query = compile
       batch_size = 100
       results = []
@@ -2454,7 +2508,16 @@ module Parse
         end
 
         response = fetch!(compiled_query)
-        break if response.error? || response.results.empty?
+        # A failed page ends paging. Under raise_on_error it raises, so a
+        # partial result set is never returned as if it were complete.
+        raise_find_error!(response, raise_on_error)
+        if response.error?
+          # Default mode keeps the rows fetched so far, but marks the set
+          # as partial so #results does not cache it.
+          @max_results_failed = true
+          break
+        end
+        break if response.results.empty?
 
         items = response.results
         items = if raw
@@ -2505,6 +2568,26 @@ module Parse
       fields = order.split(",").map { |f| f.strip.delete_prefix("-") }
       return if fields.include?("objectId") || fields.any? { |f| f.start_with?("$") }
       compiled_query[:order] = order.empty? ? "objectId" : "#{order},objectId"
+    end
+
+    # @!visibility private
+    # A helper's `raise_on_error:` argument when given, else the query's
+    # own {#raise_on_error} setting.
+    # @param value [Boolean, nil]
+    # @return [Boolean]
+    def effective_raise_on_error(value = nil)
+      return value ? true : false unless value.nil?
+      @raise_on_error ? true : false
+    end
+
+    # @!visibility private
+    # Raise a failed find response as {Parse::Error} when `raise_on_error`
+    # applies.
+    # @param response [Parse::Response]
+    # @param raise_on_error [Boolean]
+    def raise_find_error!(response, raise_on_error)
+      return unless raise_on_error && response.error?
+      raise Parse::Error.new(response.code, response.error)
     end
 
     # @!visibility private
@@ -2694,10 +2777,15 @@ module Parse
     # @return [Array<Parse::Object>] if raw is set to false, a list of matching Parse::Object subclasses.
     # @param mongo_direct [Boolean] if true, queries MongoDB directly bypassing Parse Server.
     #   Requires Parse::MongoDB to be configured. Default: false.
-    def results(raw: false, return_pointers: false, mongo_direct: false, &block)
+    # @param raise_on_error [Boolean, nil] if true, a failed Parse Server find
+    #   raises {Parse::Error} instead of returning an empty result, and a failed
+    #   page during `limit: :max` paging raises instead of returning a partial
+    #   result. Default: the query's {#raise_on_error} setting.
+    def results(raw: false, return_pointers: false, mongo_direct: false, raise_on_error: nil, &block)
       # `limit(0)` asks for no rows: answer without a request. Sending no
       # limit would return the server default page of 100.
       return [] if @limit == 0
+      raise_on_error = effective_raise_on_error(raise_on_error)
       # Use direct MongoDB query if requested
       if mongo_direct
         return results_direct(raw: raw, **mongo_direct_auth_kwargs, &block)
@@ -2718,12 +2806,12 @@ module Parse
 
       if @results.nil?
         if block_given?
-          max_results(raw: raw, return_pointers: return_pointers, &block)
+          max_results(raw: raw, return_pointers: return_pointers, raise_on_error: raise_on_error, &block)
         elsif @limit.is_a?(Numeric) || requires_aggregation_pipeline?
           # Check if this query requires aggregation pipeline processing
           if requires_aggregation_pipeline?
             # Use Aggregation class which handles both Parse Server and MongoDB direct
-            aggregation = execute_aggregation_pipeline
+            aggregation = execute_aggregation_pipeline(raise_on_error: raise_on_error)
             if raw
               items = aggregation.raw
             elsif return_pointers
@@ -2732,9 +2820,13 @@ module Parse
               items = aggregation.results
             end
             return items.each(&block) if block_given?
+            # A failed or malformed aggregation is not cached, so a later
+            # call (for example with raise_on_error) sends a new request.
+            return items if aggregation.failed? || aggregation.malformed?
             @results = items
           else
             response = fetch!(compile)
+            raise_find_error!(response, raise_on_error)
             return [] if response.error?
             items = if raw
                 response.results
@@ -2747,7 +2839,11 @@ module Parse
             @results = items
           end
         else
-          @results = max_results(raw: raw, return_pointers: return_pointers)
+          items = max_results(raw: raw, return_pointers: return_pointers, raise_on_error: raise_on_error)
+          # A page failed: return the partial set without caching it, so a
+          # later call (for example with raise_on_error) fetches again.
+          return items if @max_results_failed
+          @results = items
         end
       end
       @results
@@ -3270,16 +3366,18 @@ module Parse
     # Returns raw unprocessed results from the query (hash format)
     # @yield a block to iterate for each raw object that matched the query
     # @return [Array<Hash>] raw Parse JSON hash results
-    def raw(&block)
-      results(raw: true, &block)
+    # @param raise_on_error [Boolean, nil] see {#results}.
+    def raw(raise_on_error: nil, &block)
+      results(raw: true, raise_on_error: raise_on_error, &block)
     end
 
     # Returns only pointer objects for all matching results
     # This is memory efficient for large result sets where you only need pointers
     # @yield a block to iterate for each pointer object that matched the query
     # @return [Array<Parse::Pointer>] array of Parse::Pointer objects
-    def result_pointers(&block)
-      results(return_pointers: true, &block)
+    # @param raise_on_error [Boolean, nil] see {#results}.
+    def result_pointers(raise_on_error: nil, &block)
+      results(return_pointers: true, raise_on_error: raise_on_error, &block)
     end
 
     # Alias for result_pointers for consistency
@@ -4961,9 +5059,19 @@ module Parse
       result
     end
 
+    # Pipeline stages that are blocked to prevent data exfiltration or destructive operations.
+    # @deprecated Retained for backwards compatibility. The canonical list now lives in
+    #   {Parse::PipelineSecurity::DENIED_OPERATORS} and is enforced recursively, not only
+    #   at the top-level stage.
+    BLOCKED_PIPELINE_STAGES = Parse::PipelineSecurity::DENIED_OPERATORS
+
     # Create an Aggregation object for executing arbitrary MongoDB pipelines
     # @param pipeline [Array<Hash>] the MongoDB aggregation pipeline stages
     # @param verbose [Boolean] whether to print verbose debug output for the aggregation
+    # @param raise_on_error [Boolean] when true, a failed Parse Server aggregate
+    #   response raises {Parse::Error} instead of reading as an empty result.
+    #   See {Aggregation#initialize}. Default: the query's {#raise_on_error}
+    #   setting (false unless set).
     # @return [Aggregation] an aggregation object that can be executed
     # @example
     #   pipeline = [
@@ -4979,14 +5087,8 @@ module Parse
     #   aggregation = Document.query.aggregate(pipeline, verbose: true)
     #   # With MongoDB direct (required for $inQuery constraints in aggregation)
     #   aggregation = Document.query.aggregate(pipeline, mongo_direct: true)
-    # Pipeline stages that are blocked to prevent data exfiltration or destructive operations.
-    # @deprecated Retained for backwards compatibility. The canonical list now lives in
-    #   {Parse::PipelineSecurity::DENIED_OPERATORS} and is enforced recursively, not only
-    #   at the top-level stage.
-    BLOCKED_PIPELINE_STAGES = Parse::PipelineSecurity::DENIED_OPERATORS
-
     def aggregate(pipeline, verbose: nil, mongo_direct: nil, rewrite_lookups: nil, raw_values: false, raw_field_names: false,
-                  window_before_pipeline: false)
+                  window_before_pipeline: false, raise_on_error: nil)
       validate_pipeline!(pipeline)
 
       # Auto-rewrite LLM-style $lookup stages against logical Parse class
@@ -5179,7 +5281,8 @@ module Parse
 
       Aggregation.new(self, complete_pipeline, verbose: verbose, mongo_direct: use_mongo_direct || false,
                                                allow_internal_fields: uses_internal_fields,
-                                               raw_values: raw_values, raw_field_names: raw_field_names)
+                                               raw_values: raw_values, raw_field_names: raw_field_names,
+                                               raise_on_error: raise_on_error)
     end
 
     # @!visibility private
@@ -5259,6 +5362,7 @@ module Parse
     # into MongoDB aggregation pipeline stages.
     # @param additional_stages [Array<Hash>] optional additional pipeline stages to append
     # @param verbose [Boolean] whether to print verbose debug output for the aggregation
+    # @param raise_on_error [Boolean] see {#aggregate}. Default: the query's {#raise_on_error} setting.
     # @return [Aggregation] an aggregation object that can be executed
     # @example
     #   # Convert a regular query to aggregate pipeline
@@ -5270,7 +5374,7 @@ module Parse
     #   aggregation = query.aggregate_from_query([
     #     { "$group" => { "_id" => "$department", "count" => { "$sum" => 1 } } }
     #   ])
-    def aggregate_from_query(additional_stages = [], verbose: nil, mongo_direct: nil)
+    def aggregate_from_query(additional_stages = [], verbose: nil, mongo_direct: nil, raise_on_error: nil)
       # Build pipeline from current query constraints
       pipeline, has_lookup_stages = build_query_aggregate_pipeline
 
@@ -5283,7 +5387,13 @@ module Parse
       uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
 
       # Append any additional stages
-      pipeline.concat(additional_stages) if additional_stages.any?
+      if additional_stages.any?
+        # Caller-supplied stages are validated on their own, without the
+        # internal-field allowance the SDK-built ACL stages hold, so they
+        # cannot read `_rperm` / `_wperm` / `_tombstone`.
+        validate_pipeline!(additional_stages)
+        pipeline.concat(additional_stages)
+      end
 
       # Same routing contract as #aggregate: $lookup subqueries, an SDK ACL
       # $match, or a scoped query each require the direct-MongoDB path (REST
@@ -5311,7 +5421,8 @@ module Parse
 
       # Create Aggregation directly to avoid double-applying constraints
       Aggregation.new(self, pipeline, verbose: verbose, mongo_direct: use_mongo_direct || false,
-                                      allow_internal_fields: uses_internal_fields)
+                                      allow_internal_fields: uses_internal_fields,
+                                      raise_on_error: raise_on_error)
     end
 
     private
@@ -5451,8 +5562,10 @@ module Parse
     alias_method :aggregate_pipeline, :aggregate
 
     # Execute an aggregation pipeline for queries with pipeline constraints
+    # @param raise_on_error [Boolean, nil] see {#aggregate}; nil uses the
+    #   query's {#raise_on_error} setting.
     # @return [Aggregation] the aggregation object (use .results to get Parse objects)
-    def execute_aggregation_pipeline
+    def execute_aggregation_pipeline(raise_on_error: nil)
       pipeline, has_lookup_stages = build_aggregation_pipeline
 
       # Determine if MongoDB direct should be used:
@@ -5473,25 +5586,30 @@ module Parse
       uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
       scoped = distinct_query_is_scoped?
 
-      # Check for explicit mongo_direct preference first
-      if defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+      if scoped
+        # Same fail-closed contract as #aggregate / #aggregate_from_query:
+        # a scoped pipeline must not reach REST /aggregate, which would drop
+        # the scope and return rows the caller cannot read. Checked before
+        # an explicit `mongo_direct: false` (from readable_by and its
+        # siblings), which must not route a scoped pipeline to REST.
+        if defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
+          use_mongo_direct = true
+        else
+          raise_scoped_aggregation_requires_mongo_direct!
+        end
+      elsif defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+        # Explicit mongo_direct preference
         use_mongo_direct = @acl_query_mongo_direct
       elsif defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
-        # Auto-detect based on pipeline contents and query scope
-        if scoped || has_lookup_stages || uses_internal_fields
-          use_mongo_direct = true
-        end
-      elsif scoped
-        # Same fail-closed contract as #aggregate / #aggregate_from_query:
-        # a scoped pipeline must not fall back to REST /aggregate, which
-        # would drop the scope and return rows the caller cannot read.
-        raise_scoped_aggregation_requires_mongo_direct!
+        # Auto-detect based on pipeline contents
+        use_mongo_direct = true if has_lookup_stages || uses_internal_fields
       end
 
       # Create Aggregation directly to avoid double-applying constraints
       # The aggregate() method would redundantly add where constraints again
       Aggregation.new(self, pipeline, verbose: @verbose_aggregate, mongo_direct: use_mongo_direct,
-                                      allow_internal_fields: uses_internal_fields)
+                                      allow_internal_fields: uses_internal_fields,
+                                      raise_on_error: raise_on_error)
     end
 
     # Check if the pipeline references internal Parse fields that require MongoDB direct access
@@ -6088,7 +6206,9 @@ module Parse
     # Calculate the sum of values for a specific field.
     # @param field [Symbol, String] the field name to sum.
     # @return [Numeric] the sum of all values for the field, or 0 if no results.
-    def sum(field)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def sum(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `sum`."
       end
@@ -6101,13 +6221,15 @@ module Parse
         { "$group" => { "_id" => nil, "total" => { "$sum" => "$#{formatted_field}" } } },
       ]
 
-      execute_basic_aggregation(pipeline, "sum", field, "total")
+      execute_basic_aggregation(pipeline, "sum", field, "total", raise_on_error: raise_on_error)
     end
 
     # Calculate the average of values for a specific field.
     # @param field [Symbol, String] the field name to average.
     # @return [Float] the average of all values for the field, or 0 if no results.
-    def average(field)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def average(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `average`."
       end
@@ -6120,7 +6242,7 @@ module Parse
         { "$group" => { "_id" => nil, "avg" => { "$avg" => "$#{formatted_field}" } } },
       ]
 
-      execute_basic_aggregation(pipeline, "average", field, "avg")
+      execute_basic_aggregation(pipeline, "average", field, "avg", raise_on_error: raise_on_error)
     end
 
     alias_method :avg, :average
@@ -6128,7 +6250,9 @@ module Parse
     # Find the minimum value for a specific field.
     # @param field [Symbol, String] the field name to find minimum for.
     # @return [Object] the minimum value for the field, or nil if no results.
-    def min(field)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def min(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `min`."
       end
@@ -6141,13 +6265,15 @@ module Parse
         { "$group" => { "_id" => nil, "min" => { "$min" => "$#{formatted_field}" } } },
       ]
 
-      execute_basic_aggregation(pipeline, "min", field, "min")
+      execute_basic_aggregation(pipeline, "min", field, "min", raise_on_error: raise_on_error)
     end
 
     # Find the maximum value for a specific field.
     # @param field [Symbol, String] the field name to find maximum for.
     # @return [Object] the maximum value for the field, or nil if no results.
-    def max(field)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def max(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `max`."
       end
@@ -6160,7 +6286,7 @@ module Parse
         { "$group" => { "_id" => nil, "max" => { "$max" => "$#{formatted_field}" } } },
       ]
 
-      execute_basic_aggregation(pipeline, "max", field, "max")
+      execute_basic_aggregation(pipeline, "max", field, "max", raise_on_error: raise_on_error)
     end
 
     # Group results by a specific field and return a GroupBy object for chaining aggregations.
@@ -6190,16 +6316,25 @@ module Parse
     #   # => {#<Parse::Pointer @parse_class="Workspace" @id="team1"> => 5, ...}
     # @param mongo_direct [Boolean] if true, queries MongoDB directly bypassing Parse Server.
     #   Requires Parse::MongoDB to be configured. Default: false.
-    def group_by(field, flatten_arrays: false, sortable: false, return_pointers: false, mongo_direct: false)
+    # @param raise_on_error [Boolean] if true, a failed Parse Server aggregate
+    #   response raises {Parse::Error} (with the server's error code) and a
+    #   response that is not an Array of rows raises {Parse::Error::ProtocolError}.
+    #   By default a failed response is logged and a malformed one is not;
+    #   both return an empty result, which cannot be told apart from a
+    #   grouping that matched no rows. Default: the query's
+    #   {#raise_on_error} setting.
+    # @example Distinguish a failed aggregation from an empty one
+    #   Document.query.group_by(:category, raise_on_error: true).count
+    #   # => {} only when no rows matched; raises Parse::Error on failure
+    def group_by(field, flatten_arrays: false, sortable: false, return_pointers: false, mongo_direct: false,
+                        raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `group_by`."
       end
 
-      if sortable
-        SortableGroupBy.new(self, field, flatten_arrays: flatten_arrays, return_pointers: return_pointers, mongo_direct: mongo_direct)
-      else
-        GroupBy.new(self, field, flatten_arrays: flatten_arrays, return_pointers: return_pointers, mongo_direct: mongo_direct)
-      end
+      klass = sortable ? SortableGroupBy : GroupBy
+      klass.new(self, field, flatten_arrays: flatten_arrays, return_pointers: return_pointers,
+                             mongo_direct: mongo_direct, raise_on_error: raise_on_error)
     end
 
     # Group Parse objects by a field value and return arrays of actual objects.
@@ -6350,7 +6485,17 @@ module Parse
     #   # => [["2024-11-25", 45], ["2024-11-24", 23], ...]
     # @param mongo_direct [Boolean] if true, queries MongoDB directly bypassing Parse Server.
     #   Requires Parse::MongoDB to be configured. Default: false.
-    def group_by_date(field, interval, sortable: false, return_pointers: false, timezone: nil, mongo_direct: false)
+    # @param raise_on_error [Boolean] if true, a failed Parse Server aggregate
+    #   response raises {Parse::Error} (with the server's error code) and a
+    #   response that is not an Array of rows raises {Parse::Error::ProtocolError}.
+    #   By default a failure logs a warning and returns `{}`, which cannot be
+    #   told apart from a period range with no rows. Applies to every terminal
+    #   (`count`, `sum`, `average`, `min`, `max`) and to `sortable: true`.
+    #   Default: the query's {#raise_on_error} setting.
+    # @example Distinguish a failed aggregation from an empty one
+    #   Post.group_by_date(:created_at, :day, timezone: "America/New_York", raise_on_error: true).count
+    def group_by_date(field, interval, sortable: false, return_pointers: false, timezone: nil, mongo_direct: false,
+                                       raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `group_by_date`."
       end
@@ -6359,11 +6504,9 @@ module Parse
         raise ArgumentError, "Invalid interval. Must be one of: :year, :month, :week, :day, :hour, :minute, :second"
       end
 
-      if sortable
-        SortableGroupByDate.new(self, field, interval.to_sym, return_pointers: return_pointers, timezone: timezone, mongo_direct: mongo_direct)
-      else
-        GroupByDate.new(self, field, interval.to_sym, return_pointers: return_pointers, timezone: timezone, mongo_direct: mongo_direct)
-      end
+      klass = sortable ? SortableGroupByDate : GroupByDate
+      klass.new(self, field, interval.to_sym, return_pointers: return_pointers, timezone: timezone,
+                                              mongo_direct: mongo_direct, raise_on_error: raise_on_error)
     end
 
     # Enhanced distinct method that automatically populates Parse pointer objects at the server level.
@@ -6378,13 +6521,15 @@ module Parse
     #   # Auto-populate Parse pointer objects (much faster than manual conversion)
     #   Document.query.distinct_objects(:author_workspace)
     #   # => [#<Workspace:0x123 @attributes={"name"=>"Workspace A", ...}>, ...]
-    def distinct_objects(field, return_pointers: false)
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
+    def distinct_objects(field, return_pointers: false, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `distinct_objects`."
       end
 
       # Use aggregation pipeline to get distinct values with populated objects
-      execute_distinct_with_population(field, return_pointers: return_pointers)
+      execute_distinct_with_population(field, return_pointers: return_pointers, raise_on_error: raise_on_error)
     end
 
     private
@@ -6715,9 +6860,9 @@ module Parse
     # @param field [Symbol, String] the field name to get distinct values for.
     # @param return_pointers [Boolean] whether to return Parse::Pointer objects instead of full objects.
     # @return [Array] array of distinct values with populated objects or pointers.
-    def execute_distinct_with_population(field, return_pointers: false)
+    def execute_distinct_with_population(field, return_pointers: false, raise_on_error: nil)
       # First get the distinct pointer values using regular distinct
-      distinct_values = distinct(field, return_pointers: true)
+      distinct_values = distinct(field, return_pointers: true, raise_on_error: raise_on_error)
 
       # Filter out non-pointer values (e.g., nil, scalar values)
       pointer_values = distinct_values.select { |v| v.is_a?(Parse::Pointer) }
@@ -6741,7 +6886,8 @@ module Parse
 
           # Fetch all objects for this class in one query
           object_ids = pointers.map(&:id)
-          fetched = klass.all(:objectId.in => object_ids)
+          fetched = klass.all(:objectId.in => object_ids,
+                              raise_on_error: effective_raise_on_error(raise_on_error))
           objects.concat(fetched)
         end
 
@@ -6754,8 +6900,9 @@ module Parse
     # @param operation [String] the operation name for debugging
     # @param field [Symbol, String] the field being aggregated
     # @param result_key [String] the key to extract from the result
+    # @param raise_on_error [Boolean] see {#aggregate}.
     # @return [Object] the aggregation result
-    def execute_basic_aggregation(pipeline, operation, field, result_key)
+    def execute_basic_aggregation(pipeline, operation, field, result_key, raise_on_error: nil)
       # `limit(0)` selects no rows.
       return nil if @limit == 0
       # Add match stage if there are where conditions
@@ -6769,7 +6916,8 @@ module Parse
 
       # Use the Aggregation class to execute. The query's order / skip /
       # limit pick the rows before `$group`.
-      aggregation = aggregate(pipeline, verbose: @verbose_aggregate, window_before_pipeline: true)
+      aggregation = aggregate(pipeline, verbose: @verbose_aggregate, window_before_pipeline: true,
+                                        raise_on_error: raise_on_error)
       raw_results = aggregation.raw
 
       # Extract the result from the response
@@ -7830,9 +7978,66 @@ module Parse
     end
   end
 
+  # Shared failure handling for the REST aggregate paths of {Aggregation},
+  # {GroupBy} and {GroupByDate}. By default a failed Parse Server `/aggregate`
+  # response reads as an empty result, the same value as a pipeline that
+  # matched no rows. With `raise_on_error: true` the helpers raise instead,
+  # so callers can tell the two apart.
+  # @!visibility private
+  module AggregateErrorHandling
+    private
+
+    # Resolve a helper's `raise_on_error:` argument. An explicit true or
+    # false wins; nil (the default) falls back to the query's own
+    # {Parse::Query#raise_on_error} setting.
+    # @param value [Boolean, nil] the argument passed to the helper.
+    # @param query [Parse::Query] the query the aggregation runs against.
+    # @return [Boolean]
+    def resolve_raise_on_error(value, query)
+      return value ? true : false unless value.nil?
+      query.respond_to?(:raise_on_error) && query.raise_on_error ? true : false
+    end
+
+    # Handle an unsuccessful REST aggregate response. Raises when
+    # `raise_on_error` is set; otherwise logs a warning and returns nil so
+    # the caller can fall through to its empty result.
+    # @param response [Parse::Response] the failed response.
+    # @param label [String] a short description of the aggregation for the log line.
+    # @raise [Parse::Error] when `raise_on_error` is set.
+    def handle_aggregate_failure!(response, label)
+      code = response.respond_to?(:code) ? response.code : nil
+      message = response.respond_to?(:error) ? response.error : nil
+      raise Parse::Error.new(code, message || "aggregate failed") if @raise_on_error
+
+      # Log the error code and message, not a full `inspect`, to avoid
+      # echoing an unbounded server payload into logs.
+      logger = Parse.respond_to?(:logger) ? Parse.logger : nil
+      logger&.warn(
+        "[Parse::#{self.class.name.split("::").last}] aggregate failed " \
+        "(#{@query.instance_variable_get(:@table)} #{label}): " \
+        "code=#{code} #{message}"
+      )
+      nil
+    end
+
+    # Handle a successful response whose result is not the expected Array
+    # of rows. Raises when `raise_on_error` is set; otherwise returns nil.
+    # @param result [Object] the unexpected result value.
+    # @param label [String] a short description of the aggregation.
+    # @raise [Parse::Error::ProtocolError] when `raise_on_error` is set.
+    def handle_malformed_aggregate_result!(result, label)
+      return nil unless @raise_on_error
+      raise Parse::Error::ProtocolError,
+        "Unexpected aggregate response for #{@query.instance_variable_get(:@table)} #{label}: " \
+        "expected an Array of rows, got #{result.class}"
+    end
+  end
+
   # Helper class for executing arbitrary MongoDB aggregation pipelines.
   # Provides a consistent interface with results, raw, and result_pointers methods.
   class Aggregation
+    include AggregateErrorHandling
+
     # @return [Array<Hash>] the MongoDB aggregation pipeline stages this
     #   Aggregation will execute. Useful for previewing the routed pipeline
     #   before {#execute!}, for snapshot-based regression tests, and for
@@ -7865,9 +8070,17 @@ module Parse
     #   stages); the credential-field guard (`_hashed_password`, session tokens,
     #   auth data) is what `allow_internal_fields` relaxes, so it must never be
     #   set on a pipeline that interpolates user input. Defaults to `false`.
+    # @param raise_on_error [Boolean] when true, a failed Parse Server REST
+    #   aggregate response raises {Parse::Error} with the server's error code
+    #   and a response that is not an Array of rows raises
+    #   {Parse::Error::ProtocolError}. When false (the default), a failure is
+    #   logged and the readers return an empty result. The mongo-direct path
+    #   raises driver errors in both modes.
     def initialize(query, pipeline, verbose: nil, mongo_direct: false, max_time_ms: nil,
-                                    raw_values: false, raw_field_names: false, allow_internal_fields: false)
+                                    raw_values: false, raw_field_names: false, allow_internal_fields: false,
+                                    raise_on_error: nil)
       @query = query
+      @raise_on_error = resolve_raise_on_error(raise_on_error, query)
       @pipeline = pipeline
       @cached_response = nil
       @mongo_direct = mongo_direct
@@ -7883,6 +8096,9 @@ module Parse
     # @return [Parse::Response, Array] the aggregation response or raw results for mongo_direct
     def execute!
       return @cached_response if @cached_response
+      @rest_failed = false
+      @rest_malformed = false
+      @executed = true
 
       if @verbose
         puts "[VERBOSE AGGREGATE] Custom aggregation pipeline:"
@@ -7902,7 +8118,7 @@ module Parse
         # ever returns a shared/memoized hash.
         rest_opts = @query.send(:_opts).dup
         rest_opts[:use_master_key] = true unless rest_opts[:use_master_key] == false
-        @cached_response = @query.client.aggregate_pipeline(
+        response = @query.client.aggregate_pipeline(
           @query.instance_variable_get(:@table),
           @pipeline,
           headers: {},
@@ -7910,18 +8126,55 @@ module Parse
           raw_field_names: @raw_field_names,
           **rest_opts,
         )
+        # Check the response once here; the readers use the stored outcome.
+        @rest_failed = response.respond_to?(:error?) && response.error?
+        # Read the result once; the readers use the stored rows.
+        @rest_result = !@rest_failed && response.respond_to?(:result) ? response.result : nil
+        @rest_malformed = !@rest_failed && response.respond_to?(:result) &&
+                          !@rest_result.is_a?(Array)
+        if @rest_failed
+          # Do not cache a failure the caller asked to see raised, so a retry
+          # on the same Aggregation sends a new request.
+          @cached_response = response unless @raise_on_error
+          handle_aggregate_failure!(response, "pipeline")
+        elsif @rest_malformed
+          # A malformed response is never cached: the readers raise
+          # ProtocolError (under raise_on_error) or read it as empty, and a
+          # later call sends a new request instead of replaying it.
+          @cached_response = nil
+        else
+          @cached_response = response
+        end
+        if @verbose
+          puts "[VERBOSE AGGREGATE] Response success?: #{response.success?}"
+          puts "[VERBOSE AGGREGATE] Response result count: #{@rest_result.respond_to?(:count) ? @rest_result.count : "n/a"}"
+        end
+        return response
       end
 
       if @verbose
-        if @mongo_direct && defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
-          puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response&.count}"
-        else
-          puts "[VERBOSE AGGREGATE] Response success?: #{@cached_response.success?}"
-          puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response.result&.count}"
-        end
+        puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response&.count}"
       end
 
       @cached_response
+    end
+
+    # Whether the Parse Server REST response was an error. Executes the
+    # aggregation if it has not run yet. Always false on the mongo-direct
+    # path, where failures raise.
+    # @return [Boolean]
+    def failed?
+      execute! unless @executed
+      @rest_failed == true
+    end
+
+    # Whether the last Parse Server REST response succeeded but its result
+    # was not an Array of rows. Such a response is never cached. Executes
+    # the aggregation if it has not run yet.
+    # @return [Boolean]
+    def malformed?
+      execute! unless @executed
+      @rest_malformed == true
     end
 
     # Execute aggregation directly on MongoDB
@@ -7965,8 +8218,7 @@ module Parse
         table = @query.instance_variable_get(:@table)
         items = response.map { |raw| convert_direct_aggregation_item(raw, table) }
       else
-        return [] if response.error?
-        items = response.result.map { |item| convert_aggregation_item(item) }
+        items = rest_rows(response).map { |item| convert_aggregation_item(item) }
       end
 
       return items.each(&block) if block_given?
@@ -7974,6 +8226,27 @@ module Parse
     end
 
     private
+
+    # The rows of a REST aggregate response. A failed response was already
+    # raised or logged by {#execute!} and yields no rows. A successful
+    # response whose result is not an Array raises under `raise_on_error`
+    # and otherwise yields no rows.
+    # @param response [Parse::Response]
+    # @return [Array<Hash>]
+    # The REST response's result as read once by {#execute!}.
+    # @param response [Parse::Response]
+    # @return [Object]
+    def rest_result_of(response)
+      defined?(@rest_result) ? @rest_result : response.result
+    end
+
+    def rest_rows(response)
+      return [] if @rest_failed
+      rows = rest_result_of(response)
+      return rows if rows.is_a?(Array)
+      handle_malformed_aggregate_result!(rows, "pipeline")
+      []
+    end
 
     # Convert an aggregation result item to the appropriate type
     # @param item [Hash] the aggregation result hash
@@ -8034,9 +8307,9 @@ module Parse
     # @return [Array<Hash>] raw Parse JSON hash results
     def raw(&block)
       response = execute!
-      return [] if response.respond_to?(:error?) && response.error?
+      return [] if @rest_failed
 
-      items = response.respond_to?(:result) ? response.result : response
+      items = response.respond_to?(:result) ? rest_rows(response) : response
       items = [] unless items.is_a?(Array)
       return items.each(&block) if block_given?
       items
@@ -8054,8 +8327,7 @@ module Parse
         converted = Parse::MongoDB.convert_documents_to_parse(response, @query.instance_variable_get(:@table))
         items = @query.send(:to_pointers, converted)
       else
-        return [] if response.error?
-        items = @query.send(:to_pointers, response.result)
+        items = @query.send(:to_pointers, rest_rows(response))
       end
 
       return items.each(&block) if block_given?
@@ -8080,7 +8352,7 @@ module Parse
       if @mongo_direct && defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
         response.nil? ? 0 : response.count
       else
-        response.error? ? 0 : response.result.count
+        rest_rows(response).count
       end
     end
 
@@ -8099,35 +8371,70 @@ module Parse
     # Add additional pipeline stages
     # @param stages [Array<Hash>] additional pipeline stages to append
     # @return [Aggregation] self for chaining
+    # @raise [ArgumentError] if an appended stage uses a denied operator or
+    #   references an internal or credential field.
     def add_stages(*stages)
-      @pipeline.concat(stages.flatten)
+      added = validate_appended_stages!(stages)
+      @pipeline.concat(added)
       @cached_response = nil # Clear cache when pipeline changes
+      @executed = false
       self
     end
 
-    # Create a new Aggregation with additional stages (non-mutating)
+    # Create a new Aggregation with additional stages (non-mutating). The
+    # new Aggregation keeps this one's routing and options, so a scoped
+    # aggregation that runs mongo-direct (where the SDK enforces ACL, CLP
+    # and protectedFields) is not sent to the unscoped REST endpoint.
     # @param stages [Array<Hash>] additional pipeline stages to append
     # @return [Aggregation] new aggregation object with combined pipeline
+    # @raise [ArgumentError] if an appended stage uses a denied operator or
+    #   references an internal or credential field.
     def with_stages(*stages)
-      Aggregation.new(@query, @pipeline + stages.flatten, verbose: @verbose)
+      added = validate_appended_stages!(stages)
+      Aggregation.new(@query, @pipeline + added,
+                      verbose: @verbose, mongo_direct: @mongo_direct, max_time_ms: @max_time_ms,
+                      raw_values: @raw_values, raw_field_names: @raw_field_names,
+                      allow_internal_fields: @allow_internal_fields, raise_on_error: @raise_on_error)
     end
+
+    private
+
+    # Validate caller-appended stages without the internal-field allowance
+    # that SDK-built stages may hold. `allow_internal_fields` exists for the
+    # SDK's own ACL `$match` stages; a stage appended afterwards does not
+    # gain it, so it may not reference `_rperm` / `_wperm` / `_tombstone`.
+    # @param stages [Array] the stages as passed to {#add_stages} / {#with_stages}.
+    # @return [Array<Hash>] the flattened stages.
+    def validate_appended_stages!(stages)
+      added = stages.flatten
+      @query.send(:validate_pipeline!, added)
+      added
+    end
+
+    public
   end
 
   # Helper class for handling group_by aggregations with method chaining.
   # Supports count, sum, average, min, max operations on grouped data.
   # Can optionally flatten array fields before grouping to count individual array elements.
   class GroupBy
+    include AggregateErrorHandling
+
     # @param query [Parse::Query] the base query to group
     # @param group_field [Symbol, String] the field to group by
     # @param flatten_arrays [Boolean] whether to flatten array fields before grouping
     # @param return_pointers [Boolean] whether to return Parse::Pointer objects for pointer values
     # @param mongo_direct [Boolean] whether to query MongoDB directly bypassing Parse Server
-    def initialize(query, group_field, flatten_arrays: false, return_pointers: false, mongo_direct: false)
+    # @param raise_on_error [Boolean] whether a failed or malformed aggregate
+    #   response raises instead of returning an empty result
+    def initialize(query, group_field, flatten_arrays: false, return_pointers: false, mongo_direct: false,
+                                       raise_on_error: nil)
       @query = query
       @group_field = group_field
       @flatten_arrays = flatten_arrays
       @return_pointers = return_pointers
       @mongo_direct = mongo_direct
+      @raise_on_error = resolve_raise_on_error(raise_on_error, query)
       @sort_target = nil    # nil | :key | :value | :size
       @sort_direction = nil # :asc | :desc
     end
@@ -8318,7 +8625,7 @@ module Parse
 
       return [] if @query.instance_variable_get(:@limit) == 0
       @query.aggregate(pipeline, verbose: @query.instance_variable_get(:@verbose_aggregate),
-                                 window_before_pipeline: true).raw || []
+                                 window_before_pipeline: true, raise_on_error: @raise_on_error).raw || []
     end
 
     # Count the number of items in each group.
@@ -8510,8 +8817,15 @@ module Parse
       # Use the Aggregation class to execute. The query's order / skip /
       # limit pick the rows before `$group`.
       aggregation = @query.aggregate(pipeline, verbose: @query.instance_variable_get(:@verbose_aggregate),
-                                               window_before_pipeline: true)
-      raw_results = aggregation.raw
+                                               window_before_pipeline: true, raise_on_error: @raise_on_error)
+
+      # A failed REST response is raised (under raise_on_error) or logged by
+      # Aggregation#execute!. When `aggregate` auto-routes to mongo-direct
+      # the response is a plain Array and failures surface as exceptions.
+      response = aggregation.execute!
+      label = ":#{@group_field} #{operation}"
+      return {} if aggregation.failed?
+      raw_results = response.respond_to?(:result) ? aggregation.send(:rest_result_of, response) : response
 
       # Convert array of results to hash
       if raw_results.is_a?(Array)
@@ -8543,6 +8857,7 @@ module Parse
         end
         result_hash
       else
+        handle_malformed_aggregate_result!(raw_results, label)
         {}
       end
     end
@@ -8986,18 +9301,24 @@ module Parse
   # Helper class for handling group_by_date aggregations with method chaining.
   # Groups data by time intervals (year, month, week, day, hour) and supports aggregation operations.
   class GroupByDate
+    include AggregateErrorHandling
+
     # @param query [Parse::Query] the base query to group
     # @param date_field [Symbol, String] the date field to group by
     # @param interval [Symbol] the time interval (:year, :month, :week, :day, :hour, :minute)
     # @param timezone [String] the timezone for date operations (e.g., "America/New_York", "+05:00")
     # @param mongo_direct [Boolean] whether to query MongoDB directly bypassing Parse Server
-    def initialize(query, date_field, interval, return_pointers: false, timezone: nil, mongo_direct: false)
+    # @param raise_on_error [Boolean] whether a failed or malformed aggregate
+    #   response raises instead of returning an empty result
+    def initialize(query, date_field, interval, return_pointers: false, timezone: nil, mongo_direct: false,
+                                                raise_on_error: nil)
       @query = query
       @date_field = date_field
       @interval = interval
       @return_pointers = return_pointers
       @timezone = timezone
       @mongo_direct = mongo_direct
+      @raise_on_error = resolve_raise_on_error(raise_on_error, query)
       @sort_target = nil    # nil | :key | :value (no :size — date groupings have no list accumulator yet)
       @sort_direction = nil # :asc | :desc
     end
@@ -9266,17 +9587,14 @@ module Parse
         end
         result_hash
       else
-        unless response.success?
-          # Surface the failure (the result would otherwise be a silent `{}`)
-          # through the configured logger rather than unconditional stderr.
-          # Log the error code + message, not a full `inspect`, to avoid
-          # echoing an unbounded server payload into logs.
-          logger = Parse.respond_to?(:logger) ? Parse.logger : nil
-          logger&.warn(
-            "[Parse::GroupByDate] aggregate failed " \
-            "(#{@query.instance_variable_get(:@table)} :#{@date_field} :#{@interval}): " \
-            "code=#{response.code} #{response.error}"
-          )
+        # Surface the failure (the result would otherwise be a silent `{}`):
+        # raise when `raise_on_error` is set, otherwise log through the
+        # configured logger rather than unconditional stderr.
+        label = ":#{@date_field} :#{@interval}"
+        if response.success?
+          handle_malformed_aggregate_result!(response.result, label)
+        else
+          handle_aggregate_failure!(response, label)
         end
         {}
       end

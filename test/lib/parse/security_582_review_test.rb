@@ -129,7 +129,8 @@ class TlsVerificationGuardTest < Minitest::Test
       { "verify_mode" => OpenSSL::SSL::VERIFY_NONE },
       { verify_hostname: false },
       { verify: false },
-      Faraday::SSLOptions.new(false),
+      Faraday::SSLOptions.from(verify: false),
+      Faraday::SSLOptions.from(verify_mode: OpenSSL::SSL::VERIFY_NONE),
     ].each do |ssl|
       assert_raises(ArgumentError, "expected #{ssl.inspect} to be refused") { build(ssl) }
     end
