@@ -492,4 +492,61 @@ class GroupAggregationRaiseOnErrorTest < Minitest::Test
     assert_equal 1, entry.count
     assert_equal 7, Parse::Response.new({ "results" => [1, 2], "count" => 7 }).count
   end
+
+  # Client stub that returns queued aggregate responses in order.
+  class SequenceClient
+    attr_reader :calls
+
+    def initialize(*responses)
+      @responses = responses
+      @calls = 0
+    end
+
+    def aggregate_pipeline(_table, _pipeline, **_opts)
+      @calls += 1
+      @responses.length > 1 ? @responses.shift : @responses.first
+    end
+  end
+
+  def pipeline_query_with(*responses)
+    query = Parse::Query.new("Song")
+    client = SequenceClient.new(*responses)
+    query.define_singleton_method(:client) { client }
+    query.define_singleton_method(:requires_aggregation_pipeline?) { true }
+    query.define_singleton_method(:build_aggregation_pipeline) { [[{ "$match" => {} }], false] }
+    [query, client]
+  end
+
+  def test_malformed_pipeline_result_is_not_cached_on_the_query
+    query, client = pipeline_query_with(malformed_response)
+    assert_equal [], query.results
+    assert_raises(Parse::Error::ProtocolError) { query.results(raise_on_error: true) }
+    assert_equal 2, client.calls
+  end
+
+  def test_aggregation_retries_after_protocol_error
+    good = Parse::Response.new([{ "_id" => "Miles", "count" => 2 }])
+    query, client = query_with(nil)
+    seq = SequenceClient.new(malformed_response, good)
+    query.define_singleton_method(:client) { seq }
+    agg = query.aggregate([{ "$group" => { "_id" => "$artist" } }], raise_on_error: true)
+    assert_raises(Parse::Error::ProtocolError) { agg.raw }
+    assert_equal [{ "_id" => "Miles", "count" => 2 }], agg.raw, "recovered response is read"
+    assert_equal 2, seq.calls
+    agg.raw
+    assert_equal 2, seq.calls, "a good response is cached"
+    assert_equal 0, client.calls
+  end
+
+  def test_malformed_default_mode_is_not_cached_on_the_aggregation
+    query, = query_with(nil)
+    seq = SequenceClient.new(malformed_response, Parse::Response.new([{ "_id" => 1 }]))
+    query.define_singleton_method(:client) { seq }
+    agg = query.aggregate([{ "$match" => {} }])
+    assert_equal [], agg.raw
+    assert agg.malformed?
+    refute agg.failed?
+    assert_equal [{ "_id" => 1 }], agg.raw
+    refute agg.malformed?
+  end
 end

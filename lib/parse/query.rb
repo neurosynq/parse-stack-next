@@ -2231,12 +2231,13 @@ module Parse
         else
           # A failed response was already raised or logged by execute!.
           return 0 if aggregation.failed?
-          unless response.result.is_a?(Array)
-            aggregation.send(:handle_malformed_aggregate_result!, response.result, "count")
+          result = aggregation.send(:rest_result_of, response)
+          unless result.is_a?(Array)
+            aggregation.send(:handle_malformed_aggregate_result!, result, "count")
             return 0
           end
-          return 0 if response.result.empty?
-          response.result.first["count"] || 0
+          return 0 if result.empty?
+          result.first["count"] || 0
         end
       else
         # Use standard count endpoint for non-aggregation queries
@@ -2819,9 +2820,9 @@ module Parse
               items = aggregation.results
             end
             return items.each(&block) if block_given?
-            # A failed aggregation is not cached, so a later call (for
-            # example with raise_on_error) sends a new request.
-            return items if aggregation.failed?
+            # A failed or malformed aggregation is not cached, so a later
+            # call (for example with raise_on_error) sends a new request.
+            return items if aggregation.failed? || aggregation.malformed?
             @results = items
           else
             response = fetch!(compile)
@@ -8096,6 +8097,8 @@ module Parse
     def execute!
       return @cached_response if @cached_response
       @rest_failed = false
+      @rest_malformed = false
+      @executed = true
 
       if @verbose
         puts "[VERBOSE AGGREGATE] Custom aggregation pipeline:"
@@ -8115,7 +8118,7 @@ module Parse
         # ever returns a shared/memoized hash.
         rest_opts = @query.send(:_opts).dup
         rest_opts[:use_master_key] = true unless rest_opts[:use_master_key] == false
-        @cached_response = @query.client.aggregate_pipeline(
+        response = @query.client.aggregate_pipeline(
           @query.instance_variable_get(:@table),
           @pipeline,
           headers: {},
@@ -8124,23 +8127,33 @@ module Parse
           **rest_opts,
         )
         # Check the response once here; the readers use the stored outcome.
-        @rest_failed = @cached_response.respond_to?(:error?) && @cached_response.error?
+        @rest_failed = response.respond_to?(:error?) && response.error?
+        # Read the result once; the readers use the stored rows.
+        @rest_result = !@rest_failed && response.respond_to?(:result) ? response.result : nil
+        @rest_malformed = !@rest_failed && response.respond_to?(:result) &&
+                          !@rest_result.is_a?(Array)
         if @rest_failed
-          failed = @cached_response
           # Do not cache a failure the caller asked to see raised, so a retry
           # on the same Aggregation sends a new request.
-          @cached_response = nil if @raise_on_error
-          handle_aggregate_failure!(failed, "pipeline")
+          @cached_response = response unless @raise_on_error
+          handle_aggregate_failure!(response, "pipeline")
+        elsif @rest_malformed
+          # A malformed response is never cached: the readers raise
+          # ProtocolError (under raise_on_error) or read it as empty, and a
+          # later call sends a new request instead of replaying it.
+          @cached_response = nil
+        else
+          @cached_response = response
         end
+        if @verbose
+          puts "[VERBOSE AGGREGATE] Response success?: #{response.success?}"
+          puts "[VERBOSE AGGREGATE] Response result count: #{@rest_result.respond_to?(:count) ? @rest_result.count : "n/a"}"
+        end
+        return response
       end
 
       if @verbose
-        if @mongo_direct && defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
-          puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response&.count}"
-        else
-          puts "[VERBOSE AGGREGATE] Response success?: #{@cached_response.success?}"
-          puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response.result&.count}"
-        end
+        puts "[VERBOSE AGGREGATE] Response result count: #{@cached_response&.count}"
       end
 
       @cached_response
@@ -8151,8 +8164,17 @@ module Parse
     # path, where failures raise.
     # @return [Boolean]
     def failed?
-      execute!
+      execute! unless @executed
       @rest_failed == true
+    end
+
+    # Whether the last Parse Server REST response succeeded but its result
+    # was not an Array of rows. Such a response is never cached. Executes
+    # the aggregation if it has not run yet.
+    # @return [Boolean]
+    def malformed?
+      execute! unless @executed
+      @rest_malformed == true
     end
 
     # Execute aggregation directly on MongoDB
@@ -8211,9 +8233,16 @@ module Parse
     # and otherwise yields no rows.
     # @param response [Parse::Response]
     # @return [Array<Hash>]
+    # The REST response's result as read once by {#execute!}.
+    # @param response [Parse::Response]
+    # @return [Object]
+    def rest_result_of(response)
+      defined?(@rest_result) ? @rest_result : response.result
+    end
+
     def rest_rows(response)
       return [] if @rest_failed
-      rows = response.result
+      rows = rest_result_of(response)
       return rows if rows.is_a?(Array)
       handle_malformed_aggregate_result!(rows, "pipeline")
       []
@@ -8348,6 +8377,7 @@ module Parse
       added = validate_appended_stages!(stages)
       @pipeline.concat(added)
       @cached_response = nil # Clear cache when pipeline changes
+      @executed = false
       self
     end
 
@@ -8795,7 +8825,7 @@ module Parse
       response = aggregation.execute!
       label = ":#{@group_field} #{operation}"
       return {} if aggregation.failed?
-      raw_results = response.respond_to?(:result) ? response.result : response
+      raw_results = response.respond_to?(:result) ? aggregation.send(:rest_result_of, response) : response
 
       # Convert array of results to hash
       if raw_results.is_a?(Array)

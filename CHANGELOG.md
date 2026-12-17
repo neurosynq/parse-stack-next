@@ -24,7 +24,8 @@ recommended.
   `sortable: true`, and is held by the `Parse::Aggregation` that
   `aggregate` returns, so `results`, `raw`, `count`, `first`, and
   `result_pointers` all raise. A failed response is not cached under
-  `raise_on_error`, so calling a reader again sends a new request.
+  `raise_on_error`, and a malformed response is never cached, so calling a
+  reader again sends a new request.
 - **NEW**: `Query#results`, `#raw`, `#result_pointers`, `#first`, and `#all`
   accept `raise_on_error: true`, so a failed REST find raises `Parse::Error`
   instead of returning `[]` or `nil`. When `limit: :max` paging hits a failed
