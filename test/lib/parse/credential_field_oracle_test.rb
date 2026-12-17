@@ -66,4 +66,47 @@ class CredentialFieldOracleTest < Minitest::Test
     assert_nil refuse.call([{ "$match" => { "title" => "text" } }, { "$project" => { "text" => 1 } }])
     assert_nil refuse.call([{ "$search" => { "text" => { "query" => "x", "path" => "title" } } }])
   end
+
+  def test_order_check_covers_p_prefix_and_wire_names
+    %w[_p_sessionToken -_p_sessionToken _p_authData.anonymous.id _p__session_token _p_SessionToken].each do |order|
+      wire = Parse::Agent::Tools.wire_order("_User", order)
+      assert_raises(Translator::ConstraintSecurityError, "#{order} -> #{wire}") do
+        Translator.assert_order_fields_permitted!(Parse::Agent::Tools.order_field_names(wire))
+      end
+    end
+  end
+
+  def test_where_refuses_p_prefixed_credential_names
+    assert_denied("_p_sessionToken" => "x")
+    assert_denied("_p_authData.anonymous.id" => "x")
+  end
+
+  def test_select_key_is_checked
+    where = { "objectId" => { "$select" => { "query" => { "className" => "_User", "where" => {} },
+                                             "key" => "sessionToken" } } }
+    Parse::Agent::Tools.stub(:assert_class_accessible!, nil) do
+      assert_raises(Translator::ConstraintSecurityError) { Translator.translate(where) }
+    end
+  end
+
+  ScopedAgent = Struct.new(:requires_mongo_direct, :client_mode) do
+    def requires_mongo_direct? = requires_mongo_direct
+    def client_mode? = client_mode
+  end
+
+  def test_text_refused_for_scoped_and_client_mode_agents
+    where = { "$text" => { "$search" => "x" } }
+    [ScopedAgent.new(true, false), ScopedAgent.new(false, true)].each do |agent|
+      err = assert_raises(Translator::ConstraintSecurityError) { Translator.translate(where, agent) }
+      assert_includes err.message, "$text"
+    end
+    nested = { "title" => { "$text" => { "$search" => "x" } } }
+    assert_raises(Translator::ConstraintSecurityError) { Translator.translate(nested, ScopedAgent.new(true, false)) }
+  end
+
+  def test_text_allowed_for_master_agent_and_no_agent
+    where = { "$text" => { "$search" => "x" } }
+    refute_nil Translator.translate(where, ScopedAgent.new(false, false))
+    refute_nil Translator.translate(where)
+  end
 end

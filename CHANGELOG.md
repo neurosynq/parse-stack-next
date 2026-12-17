@@ -6,8 +6,9 @@ An error-reporting release. Failed Parse Server queries and aggregations can
 now raise instead of reading as an empty result, a failed REST count no longer
 reports one row, `Aggregation#with_stages` keeps mongo-direct routing, and
 locked dependencies are refreshed, including the Rack 3.2.9 and mongo 2.26.2
-security releases. The agent tools and scoped mongo-direct reads now refuse credential-field and
-`$text` oracles, and Parse Server 9.12.0 or later is recommended.
+security releases. The agent tools and scoped mongo-direct reads now refuse
+credential-field and `$text` oracles, and Parse Server 9.12.0 or later is
+recommended.
 
 #### Queries and aggregation helpers can raise on a failure
 
@@ -50,7 +51,8 @@ security releases. The agent tools and scoped mongo-direct reads now refuse cred
   `Query#count` returned 1 when the count request failed (for example on a
   class-level permission denial). A failed count now returns 0, or raises
   under `raise_on_error: true`. The query's internal count flag is also
-  restored when the request raises.
+  restored when the request raises. A gateway or transport failure, such
+  as a 502 page from a proxy, also returns 0.
 
 #### Derived aggregations keep their routing
 
@@ -68,21 +70,15 @@ security releases. The agent tools and scoped mongo-direct reads now refuse cred
   internal-field allowance the SDK's own ACL stages hold. An appended stage
   that uses a denied operator or references `_rperm`, `_wperm`, `_tombstone`,
   or a credential field raises `ArgumentError`.
-
-#### Dependency updates
-
-- **CHANGED**: Bumped locked dependencies to their latest compatible releases:
-  `connection_pool` 3.0.2 → 3.0.3, `faraday` 2.15.1 → 2.16.0, `graphql`
-  2.6.15 → 2.6.16, `mongo` 2.26.1 → 2.26.2, `rack` 3.2.8 → 3.2.9,
-  `rack-protection` 4.2.1 → 4.2.2, `redis` 6.0.0 → 6.1.1, `redis-client`
-  0.30.1 → 0.31.0, and `yard` 0.9.45 → 0.9.47. The test-only `puma` and
-  `sinatra` dependencies move 8.0.2 → 8.2.0 and 4.2.1 → 4.2.2. Rack 3.2.9
-  fixes GHSA-r243-pfwh-7rpx, GHSA-58mf-c3jj-277p, GHSA-mhj6-xc86-54m8,
-  GHSA-frgv-948x-h96g, and GHSA-f7cc-57h7-qrcg; mongo 2.26.2 fixes
-  CVE-2026-129929 (NUL characters in PLAIN authentication credentials).
-- **CHANGED**: CI actions are updated: `ruby/setup-ruby` 1.338.0 → 1.349.0,
-  `github/codeql-action` 4.39.3 → 4.39.6, and `rubygems/release-gem` 1.4.1 →
-  1.5.0.
+- **FIXED**: A scoped query (session token, `scope_to_user`, or a
+  `Parse.with_session` block) whose pipeline came from `readable_by` or a
+  sibling called with `mongo_direct: false` was sent by `results` and
+  `count` to Parse Server's REST `/aggregate` endpoint with the master key.
+  A scoped pipeline now always runs mongo-direct, or fails closed with the
+  same error as `aggregate` when mongo-direct is not configured.
+- **FIXED**: `aggregate_from_query(additional_stages)` validates the
+  caller's stages on their own, without the internal-field allowance the
+  SDK-built ACL stages hold, matching `add_stages` and `with_stages`.
 
 #### Credential-field and text-search oracles are refused
 
@@ -105,6 +101,30 @@ security releases. The agent tools and scoped mongo-direct reads now refuse cred
   Parse Server GHSA-cv64-vhp5-qhhv. The protectedFields checks are by field
   name and do not see inside an index. Master-key reads and Atlas Search
   (`$search`, which checks protected paths) are unchanged.
+- **FIXED**: The agent tools' `order:` check runs on the names as given and
+  on the wire names sent to Parse Server, so a `_p_` prefix
+  (`_p_sessionToken`) or a `field_map` alias that resolves to a credential
+  field is refused too. The `key` of a `$select` / `$dontSelect` subquery is
+  checked against the same list.
+- **FIXED**: A scoped or client-mode agent can no longer send `$text` in
+  `where:` on the REST path. A text index can cover protected fields, and
+  no stable Parse Server release has the GHSA-cv64-vhp5-qhhv fix yet.
+  Master-key agents are unchanged.
+
+#### Dependency updates
+
+- **CHANGED**: Bumped locked dependencies to their latest compatible releases:
+  `connection_pool` 3.0.2 → 3.0.3, `faraday` 2.15.1 → 2.16.0, `graphql`
+  2.6.15 → 2.6.16, `mongo` 2.26.1 → 2.26.2, `rack` 3.2.8 → 3.2.9,
+  `rack-protection` 4.2.1 → 4.2.2, `redis` 6.0.0 → 6.1.1, `redis-client`
+  0.30.1 → 0.31.0, and `yard` 0.9.45 → 0.9.47. The test-only `puma` and
+  `sinatra` dependencies move 8.0.2 → 8.2.0 and 4.2.1 → 4.2.2. Rack 3.2.9
+  fixes GHSA-r243-pfwh-7rpx, GHSA-58mf-c3jj-277p, GHSA-mhj6-xc86-54m8,
+  GHSA-frgv-948x-h96g, and GHSA-f7cc-57h7-qrcg; mongo 2.26.2 fixes
+  CVE-2026-129929 (NUL characters in PLAIN authentication credentials).
+- **CHANGED**: CI actions are updated: `ruby/setup-ruby` 1.338.0 → 1.349.0,
+  `github/codeql-action` 4.39.3 → 4.39.6, and `rubygems/release-gem` 1.4.1 →
+  1.5.0.
 
 #### Parse Server 9.12.0
 
@@ -141,9 +161,14 @@ security releases. The agent tools and scoped mongo-direct reads now refuse cred
   `requestComplexity.allowTextSearch: false` if non-master callers do not use
   text search.
 - The `:field.text_search` constraint and other `$text` queries still work
-  on REST queries and on master-key mongo-direct reads. A scoped mongo-direct read
-  that used them now raises `Parse::MongoDB::DeniedOperator`; use Atlas
-  Search, or run that read with master authority.
+  on REST queries and on master-key mongo-direct reads. A scoped
+  mongo-direct read that used them now raises
+  `Parse::MongoDB::DeniedOperator`, and a scoped or client-mode agent's
+  `$text` raises `ConstraintSecurityError`; use Atlas Search, or run the
+  read with master authority.
+- A scoped query built with `readable_by(..., mongo_direct: false)` and its
+  siblings now runs mongo-direct, or raises when mongo-direct is not
+  configured. It previously ran on REST `/aggregate` with the master key.
 - Faraday 2.16 rebuilt `Faraday::SSLOptions` on keyword accessors, so the
   positional form `Faraday::SSLOptions.new(false)` no longer sets `verify`.
   The client's refusal to disable TLS verification is unchanged and still

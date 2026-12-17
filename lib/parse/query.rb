@@ -890,7 +890,8 @@ module Parse
           self.cache = value
         elsif expr_sym == :raise_on_error
           # A query option, not a field constraint.
-          self.raise_on_error = value ? true : false
+          # A String "false" (e.g. from a params hash) is false.
+          self.raise_on_error = value == true || value.to_s.strip.casecmp?("true")
         elsif expr_sym == :use_master_key
           self.use_master_key = value
         elsif expr_sym == :session
@@ -2041,6 +2042,8 @@ module Parse
     #   values MongoDB-side via a `$sort` stage after `$group`. Default: nil
     #   (no sort — the caller can `.sort` the returned Array in Ruby).
     # @version 1.8.0
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def distinct(field, return_pointers: false, mongo_direct: false, order: nil, raise_on_error: nil)
       # Explicit opt-in to direct MongoDB
       if mongo_direct
@@ -2195,16 +2198,22 @@ module Parse
         uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
         scoped = distinct_query_is_scoped?
         use_mongo_direct = false
-        if defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+        if scoped
+          # Same fail-closed contract as #aggregate / #aggregate_from_query:
+          # a scoped count must not reach REST /aggregate, which would drop
+          # the scope and count rows the caller cannot read. Checked before
+          # an explicit `mongo_direct: false` (from readable_by and its
+          # siblings), which must not route a scoped count to REST.
+          if defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
+            use_mongo_direct = true
+          else
+            raise_scoped_aggregation_requires_mongo_direct!
+          end
+        elsif defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
           use_mongo_direct = @acl_query_mongo_direct
-        elsif (scoped || has_lookup_stages || uses_internal_fields) &&
+        elsif (has_lookup_stages || uses_internal_fields) &&
               defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
           use_mongo_direct = true
-        elsif scoped
-          # Same fail-closed contract as #aggregate / #aggregate_from_query:
-          # a scoped count must not fall back to REST /aggregate, which
-          # would drop the scope and count rows the caller cannot read.
-          raise_scoped_aggregation_requires_mongo_direct!
         end
 
         # Execute aggregation
@@ -2220,20 +2229,31 @@ module Parse
           return 0 if response.nil? || response.empty?
           response.first["count"] || 0
         else
-          return 0 if response.error? || !response.result.is_a?(Array) || response.result.empty?
+          # A failed response was already raised or logged by execute!.
+          return 0 if aggregation.failed?
+          unless response.result.is_a?(Array)
+            aggregation.send(:handle_malformed_aggregate_result!, response.result, "count")
+            return 0
+          end
+          return 0 if response.result.empty?
           response.result.first["count"] || 0
         end
       else
         # Use standard count endpoint for non-aggregation queries
         old_value = @count
         @count = 1
+        response = nil
         begin
           response = client.find_objects(@table, compile.as_json, **_opts)
         ensure
           @count = old_value
         end
-        if effective_raise_on_error(raise_on_error) && response.error?
-          raise Parse::Error.new(response.code, response.error)
+        if response.error?
+          raise Parse::Error.new(response.code, response.error) if effective_raise_on_error(raise_on_error)
+          # Checked here rather than relying on Response#count: a gateway
+          # or transport failure is marked as an error only after the body
+          # was parsed, so its count may still read as 1.
+          return 0
         end
         response.count
       end
@@ -2251,6 +2271,8 @@ module Parse
     #  query.count_distinct(:artist)
     # @return [Integer] the count of distinct values
     # @note This feature requires MongoDB aggregation pipeline support in Parse Server.
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def count_distinct(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `count_distinct`."
@@ -2747,6 +2769,10 @@ module Parse
     # @return [Array<Parse::Object>] if raw is set to false, a list of matching Parse::Object subclasses.
     # @param mongo_direct [Boolean] if true, queries MongoDB directly bypassing Parse Server.
     #   Requires Parse::MongoDB to be configured. Default: false.
+    # @param raise_on_error [Boolean, nil] if true, a failed Parse Server find
+    #   raises {Parse::Error} instead of returning an empty result, and a failed
+    #   page during `limit: :max` paging raises instead of returning a partial
+    #   result. Default: the query's {#raise_on_error} setting.
     def results(raw: false, return_pointers: false, mongo_direct: false, raise_on_error: nil, &block)
       # `limit(0)` asks for no rows: answer without a request. Sending no
       # limit would return the server default page of 100.
@@ -2786,6 +2812,9 @@ module Parse
               items = aggregation.results
             end
             return items.each(&block) if block_given?
+            # A failed aggregation is not cached, so a later call (for
+            # example with raise_on_error) sends a new request.
+            return items if aggregation.failed?
             @results = items
           else
             response = fetch!(compile)
@@ -3325,6 +3354,7 @@ module Parse
     # Returns raw unprocessed results from the query (hash format)
     # @yield a block to iterate for each raw object that matched the query
     # @return [Array<Hash>] raw Parse JSON hash results
+    # @param raise_on_error [Boolean, nil] see {#results}.
     def raw(raise_on_error: nil, &block)
       results(raw: true, raise_on_error: raise_on_error, &block)
     end
@@ -3333,6 +3363,7 @@ module Parse
     # This is memory efficient for large result sets where you only need pointers
     # @yield a block to iterate for each pointer object that matched the query
     # @return [Array<Parse::Pointer>] array of Parse::Pointer objects
+    # @param raise_on_error [Boolean, nil] see {#results}.
     def result_pointers(raise_on_error: nil, &block)
       results(return_pointers: true, raise_on_error: raise_on_error, &block)
     end
@@ -5344,7 +5375,13 @@ module Parse
       uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
 
       # Append any additional stages
-      pipeline.concat(additional_stages) if additional_stages.any?
+      if additional_stages.any?
+        # Caller-supplied stages are validated on their own, without the
+        # internal-field allowance the SDK-built ACL stages hold, so they
+        # cannot read `_rperm` / `_wperm` / `_tombstone`.
+        validate_pipeline!(additional_stages)
+        pipeline.concat(additional_stages)
+      end
 
       # Same routing contract as #aggregate: $lookup subqueries, an SDK ACL
       # $match, or a scoped query each require the direct-MongoDB path (REST
@@ -5537,19 +5574,23 @@ module Parse
       uses_internal_fields = pipeline_uses_internal_fields?(pipeline)
       scoped = distinct_query_is_scoped?
 
-      # Check for explicit mongo_direct preference first
-      if defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+      if scoped
+        # Same fail-closed contract as #aggregate / #aggregate_from_query:
+        # a scoped pipeline must not reach REST /aggregate, which would drop
+        # the scope and return rows the caller cannot read. Checked before
+        # an explicit `mongo_direct: false` (from readable_by and its
+        # siblings), which must not route a scoped pipeline to REST.
+        if defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
+          use_mongo_direct = true
+        else
+          raise_scoped_aggregation_requires_mongo_direct!
+        end
+      elsif defined?(@acl_query_mongo_direct) && !@acl_query_mongo_direct.nil?
+        # Explicit mongo_direct preference
         use_mongo_direct = @acl_query_mongo_direct
       elsif defined?(Parse::MongoDB) && Parse::MongoDB.enabled?
-        # Auto-detect based on pipeline contents and query scope
-        if scoped || has_lookup_stages || uses_internal_fields
-          use_mongo_direct = true
-        end
-      elsif scoped
-        # Same fail-closed contract as #aggregate / #aggregate_from_query:
-        # a scoped pipeline must not fall back to REST /aggregate, which
-        # would drop the scope and return rows the caller cannot read.
-        raise_scoped_aggregation_requires_mongo_direct!
+        # Auto-detect based on pipeline contents
+        use_mongo_direct = true if has_lookup_stages || uses_internal_fields
       end
 
       # Create Aggregation directly to avoid double-applying constraints
@@ -6153,6 +6194,8 @@ module Parse
     # Calculate the sum of values for a specific field.
     # @param field [Symbol, String] the field name to sum.
     # @return [Numeric] the sum of all values for the field, or 0 if no results.
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def sum(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `sum`."
@@ -6172,6 +6215,8 @@ module Parse
     # Calculate the average of values for a specific field.
     # @param field [Symbol, String] the field name to average.
     # @return [Float] the average of all values for the field, or 0 if no results.
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def average(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `average`."
@@ -6193,6 +6238,8 @@ module Parse
     # Find the minimum value for a specific field.
     # @param field [Symbol, String] the field name to find minimum for.
     # @return [Object] the minimum value for the field, or nil if no results.
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def min(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `min`."
@@ -6212,6 +6259,8 @@ module Parse
     # Find the maximum value for a specific field.
     # @param field [Symbol, String] the field name to find maximum for.
     # @return [Object] the maximum value for the field, or nil if no results.
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def max(field, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `max`."
@@ -6258,8 +6307,10 @@ module Parse
     # @param raise_on_error [Boolean] if true, a failed Parse Server aggregate
     #   response raises {Parse::Error} (with the server's error code) and a
     #   response that is not an Array of rows raises {Parse::Error::ProtocolError}.
-    #   By default both are logged and return an empty result, which cannot be
-    #   told apart from a grouping that matched no rows. Default: false.
+    #   By default a failed response is logged and a malformed one is not;
+    #   both return an empty result, which cannot be told apart from a
+    #   grouping that matched no rows. Default: the query's
+    #   {#raise_on_error} setting.
     # @example Distinguish a failed aggregation from an empty one
     #   Document.query.group_by(:category, raise_on_error: true).count
     #   # => {} only when no rows matched; raises Parse::Error on failure
@@ -6428,7 +6479,7 @@ module Parse
     #   By default a failure logs a warning and returns `{}`, which cannot be
     #   told apart from a period range with no rows. Applies to every terminal
     #   (`count`, `sum`, `average`, `min`, `max`) and to `sortable: true`.
-    #   Default: false.
+    #   Default: the query's {#raise_on_error} setting.
     # @example Distinguish a failed aggregation from an empty one
     #   Post.group_by_date(:created_at, :day, timezone: "America/New_York", raise_on_error: true).count
     def group_by_date(field, interval, sortable: false, return_pointers: false, timezone: nil, mongo_direct: false,
@@ -6458,6 +6509,8 @@ module Parse
     #   # Auto-populate Parse pointer objects (much faster than manual conversion)
     #   Document.query.distinct_objects(:author_workspace)
     #   # => [#<Workspace:0x123 @attributes={"name"=>"Workspace A", ...}>, ...]
+    # @param raise_on_error [Boolean, nil] see {#aggregate}. Default: the
+    #   query's {#raise_on_error} setting.
     def distinct_objects(field, return_pointers: false, raise_on_error: nil)
       if field.nil? || !field.respond_to?(:to_s)
         raise ArgumentError, "Invalid field name passed to `distinct_objects`."

@@ -99,9 +99,11 @@ module Parse
       #   root, and the key is checked both as given and in its wire form,
       #   so `session_token` and `auth_data` are refused too.
       #
-      # Mirrored in Parse::PipelineSecurity::INTERNAL_FIELDS_DENYLIST so
-      # the aggregate pipeline path is covered independently (the two
-      # modules can be loaded in any order; duplication is intentional).
+      # Overlaps Parse::PipelineSecurity::INTERNAL_FIELDS_DENYLIST, which
+      # covers the aggregate pipeline path independently (the two modules
+      # can be loaded in any order; duplication is intentional). The REST
+      # names `sessionToken` and `authData` are specific to this list: they
+      # are not stored under those names in MongoDB.
       DENIED_WHERE_KEYS = %w[
         _hashed_password _password_history
         _session_token _sessionToken
@@ -214,7 +216,7 @@ module Parse
         constraints.transform_keys(&:to_s).each_with_object({}) do |(key, value), result|
           # Check for blocked operators at the root level
           if key.start_with?("$")
-            validate_operator!(key)
+            validate_operator!(key, agent)
           end
           # H1 / M1: reject keys that reference internal Parse Server columns.
           # These enable bcrypt-hash and session-token oracle attacks via
@@ -293,7 +295,7 @@ module Parse
       # `$relatedTo` accessibility checks run for operators in pure-operator
       # hashes AND for operators mixed with field-key siblings.
       def translate_operator_value(op, val, depth:, agent: nil)
-        validate_operator!(op)
+        validate_operator!(op, agent)
         # NEW-TOOLS-7: validate $regex / $options operands before
         # forwarding to MongoDB.
         assert_regex_operand_safe!(op, val) if op == "$regex" || op == "$options"
@@ -334,6 +336,13 @@ module Parse
 
         if embedded_class_name
           assert_embedded_class_accessible!(op, embedded_class_name, agent: agent)
+        end
+
+        # The `key` a `$select` / `$dontSelect` reads from the inner class is
+        # a field reference too: `key: "sessionToken"` matches outer rows
+        # against other users' tokens.
+        if (op == "$select" || op == "$dontSelect") && val.key?("key")
+          assert_where_key_permitted!(val["key"].to_s)
         end
 
         # Recursively translate the inner where clause so denied
@@ -599,17 +608,26 @@ module Parse
         return if key.start_with?("$") # operators handled separately
 
         k = key.to_s
-        candidates = [k, k.split(".", 2).first]
+        # `_p_` is stripped by the tools' wire-name resolution, so
+        # `_p_sessionToken` must be checked as `sessionToken`.
+        bare = k.sub(/\A_p_/, "")
+        candidates = [k, k.split(".", 2).first, bare, bare.split(".", 2).first]
         wire = begin
             columnize(k)
           rescue StandardError
             nil
           end
         candidates.push(wire, wire.split(".", 2).first) if wire.is_a?(String)
+        bare_wire = begin
+            columnize(bare)
+          rescue StandardError
+            nil
+          end
+        candidates.push(bare_wire, bare_wire.split(".", 2).first) if bare_wire.is_a?(String)
         if candidates.any? { |c| denied_field_name?(c) }
           raise ConstraintSecurityError.new(
             "SECURITY: Field key '#{k}' is an internal Parse Server column and " \
-            "must not appear in a where: constraint. Querying against this field " \
+            "must not appear in a where: constraint or order: field. Querying against this field " \
             "creates an oracle that can exfiltrate credential or token data via " \
             "count deltas.",
             operator: k,
@@ -625,13 +643,36 @@ module Parse
           DENIED_WHERE_KEY_PREFIXES.any? { |prefix| name.start_with?(prefix) }
       end
 
+      # @param agent [Parse::Agent, nil]
+      # @return [Boolean] true for an agent with a session-token, acl_user,
+      #   or acl_role scope, or one running in client mode (no master key).
+      def agent_scoped?(agent)
+        return false if agent.nil?
+        (agent.respond_to?(:requires_mongo_direct?) && agent.requires_mongo_direct?) ||
+          (agent.respond_to?(:client_mode?) && agent.client_mode?)
+      end
+
       # Validate an operator is allowed (strict whitelist enforcement).
       #
       # @param op [String] the operator to validate
       # @raise [ConstraintSecurityError] if operator is blocked
       # @raise [InvalidOperatorError] if operator is unknown
-      def validate_operator!(op)
+      def validate_operator!(op, agent = nil)
         op_str = op.to_s
+
+        # `$text` matches against the class's text index, which can cover
+        # protectedFields and fields the caller cannot read, so the rows
+        # it returns reveal their contents (Parse Server
+        # GHSA-cv64-vhp5-qhhv, not fixed in a stable release). Refused for
+        # any agent that is not a master-key agent.
+        if op_str == "$text" && agent_scoped?(agent)
+          raise ConstraintSecurityError.new(
+            "SECURITY: Operator '$text' is not allowed for a scoped or client-mode " \
+            "agent: a text index can cover fields the agent cannot read.",
+            operator: op_str,
+            reason: :text_search_scoped,
+          )
+        end
 
         # Check blocklist FIRST - these are security violations
         if BLOCKED_OPERATORS.include?(op_str)

@@ -366,7 +366,7 @@ class GroupAggregationRaiseOnErrorTest < Minitest::Test
 
   def test_results_raise_on_error_raises_on_failed_page_instead_of_truncating
     page = Parse::Response.new({ "results" => Array.new(100) { |i| { "objectId" => "id#{i}" } } })
-    query, client = find_query_with(page, error_response, constraints: { limit: :max })
+    query, = find_query_with(page, error_response, constraints: { limit: :max })
     assert_equal 100, query.raw.size, "default mode keeps the old truncating behavior"
     query, client = find_query_with(page, error_response, constraints: { limit: :max })
     assert_raises(Parse::Error) { query.raw(raise_on_error: true) }
@@ -390,5 +390,67 @@ class GroupAggregationRaiseOnErrorTest < Minitest::Test
     client.define_singleton_method(:find_objects) { |*_a, **_k| response }
     query.define_singleton_method(:client) { client }
     assert_raises(Parse::Error) { query.count }
+  end
+
+  # ---- review follow-ups ---------------------------------------------------------
+
+  def gateway_failure
+    r = Parse::Response.new
+    r.code = 502
+    r.error = "Bad Gateway"
+    r
+  end
+
+  def test_count_returns_zero_for_gateway_failure
+    query = Parse::Query.new("Song")
+    client = Object.new
+    response = gateway_failure
+    client.define_singleton_method(:find_objects) { |*_a, **_k| response }
+    query.define_singleton_method(:client) { client }
+    assert_equal 1, response.count, "precondition: the Response itself still counts 1"
+    assert_equal 0, query.count
+    err = assert_raises(Parse::Error) { query.count(raise_on_error: true) }
+    assert_equal 502, err.code
+  end
+
+  def test_string_false_is_false
+    assert_equal false, Parse::Query.new("Song", "raise_on_error" => "false").raise_on_error
+    assert_equal true, Parse::Query.new("Song", "raise_on_error" => "true").raise_on_error
+    assert_equal false, Parse::Query.new("Song", raise_on_error: nil).raise_on_error
+  end
+
+  def test_aggregate_from_query_refuses_internal_fields_in_caller_stages
+    query, = query_with(empty_response)
+    assert_raises(ArgumentError) { query.aggregate_from_query([{ "$project" => { "_rperm" => 1 } }]) }
+  end
+
+  def test_failed_pipeline_results_are_not_cached
+    query, client = query_with(error_response)
+    query.define_singleton_method(:requires_aggregation_pipeline?) { true }
+    query.define_singleton_method(:build_aggregation_pipeline) { [[{ "$match" => {} }], false] }
+    assert_equal [], query.results
+    assert_raises(Parse::Error) { query.results(raise_on_error: true) }
+    assert_equal 2, client.calls
+  end
+
+  def test_pipeline_count_raises_on_malformed_result
+    query, = query_with(malformed_response)
+    query.define_singleton_method(:requires_aggregation_pipeline?) { true }
+    query.define_singleton_method(:build_aggregation_pipeline) { [[{ "$match" => {} }], false] }
+    assert_equal 0, query.count
+    assert_raises(Parse::Error::ProtocolError) { query.count(raise_on_error: true) }
+  end
+
+  def test_scoped_pipeline_with_explicit_mongo_direct_false_fails_closed
+    query, client = query_with(empty_response)
+    query.define_singleton_method(:requires_aggregation_pipeline?) { true }
+    query.define_singleton_method(:build_aggregation_pipeline) { [[{ "$match" => {} }], false] }
+    query.define_singleton_method(:distinct_query_is_scoped?) { true }
+    query.instance_variable_set(:@acl_query_mongo_direct, false)
+    Parse::MongoDB.stub(:enabled?, false) do
+      assert_raises(StandardError) { query.results }
+      assert_raises(StandardError) { query.count }
+    end
+    assert_equal 0, client.calls, "a scoped pipeline must not reach REST /aggregate"
   end
 end

@@ -3296,7 +3296,11 @@ module Parse
         # constraints, before the server-owned tenant / per-agent /
         # canonical constraints are merged in.
         assert_where_fields_in_allowlist!(class_name, where)
+        # Checked on the names as given and on the wire names actually sent:
+        # wire resolution strips `_p_` and applies field_map aliases, which
+        # could otherwise turn an allowed-looking name into `sessionToken`.
         ConstraintTranslator.assert_order_fields_permitted!(order_field_names(order))
+        ConstraintTranslator.assert_order_fields_permitted!(order_field_names(wire_order(class_name, order)))
         assert_fields_in_allowlist!(class_name, order_field_names(order).map { |f| wire_field_path(class_name, f) })
         # Send the names that were checked: `email` resolves to the declared
         # column it was validated as, never to a same-named hidden column.
@@ -5029,7 +5033,11 @@ module Parse
         # constraints, before the server-owned tenant / per-agent /
         # canonical constraints are merged in.
         assert_where_fields_in_allowlist!(class_name, where)
+        # Checked on the names as given and on the wire names actually sent:
+        # wire resolution strips `_p_` and applies field_map aliases, which
+        # could otherwise turn an allowed-looking name into `sessionToken`.
         ConstraintTranslator.assert_order_fields_permitted!(order_field_names(order))
+        ConstraintTranslator.assert_order_fields_permitted!(order_field_names(wire_order(class_name, order)))
         assert_fields_in_allowlist!(class_name, order_field_names(order).map { |f| wire_field_path(class_name, f) })
         # Send the names that were checked: `email` resolves to the declared
         # column it was validated as, never to a same-named hidden column.

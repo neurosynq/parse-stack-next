@@ -417,8 +417,9 @@ module Parse
       #  # raise Parse::Error on a failed aggregation instead of returning 0
       #  Song.count_distinct(:genre, :play_count.gt => 100, raise_on_error: true)
       # @param field [Symbol|String] The name of the field to count distinct values for.
-      # @param constraints (see #all) `raise_on_error: true` is read as a
-      #   query option, not a field constraint.
+      # @param constraints [Hash] a set of {Parse::Query} constraints (see .all).
+      #   `raise_on_error: true` is read as a query option, not a field
+      #   constraint.
       # @return [Integer] the number of distinct values
       # @see Parse::Query#count_distinct
       def count_distinct(field, constraints = {})
@@ -433,8 +434,9 @@ module Parse
       #  # raise Parse::Error on a failed aggregation instead of returning []
       #  cities = User.distinct(:city, :age.gt => 21, raise_on_error: true)
       # @param field The name of the field to use for unique aggregation.
-      # @param constraints (see #all) `raise_on_error: true` is read as a
-      #   query option, not a field constraint.
+      # @param constraints [Hash] a set of {Parse::Query} constraints (see .all).
+      #   `raise_on_error: true` is read as a query option, not a field
+      #   constraint.
       # @return [Array] a list of distinct values
       # @see Parse::Query#distinct
       def distinct(field, constraints = {})
