@@ -1,5 +1,169 @@
 ## parse-stack-next Changelog
 
+### 5.8.6
+
+An error-reporting release. Failed Parse Server queries and aggregations can
+now raise instead of reading as an empty result, a failed REST count no longer
+reports one row, `Aggregation#with_stages` keeps mongo-direct routing, and
+locked dependencies are refreshed, including the Rack 3.2.9 and mongo 2.26.2
+security releases. The agent tools and scoped mongo-direct reads now refuse credential-field and
+`$text` oracles, and Parse Server 9.12.0 or later is recommended.
+
+#### Queries and aggregation helpers can raise on a failure
+
+- **NEW**: `group_by`, `group_by_date`, `aggregate`, `aggregate_from_query`,
+  `sum`, `average`, `min`, `max`, `count_distinct`, `distinct`,
+  `distinct_pointers`, `distinct_objects`, and `count` accept
+  `raise_on_error: true`. A failed Parse Server aggregate response then raises
+  `Parse::Error` with the server's error code, and a successful response whose
+  result is not an Array of rows raises `Parse::Error::ProtocolError`. Without
+  the option a failure still returns the empty value (`{}`, `[]`, `0`, or
+  `nil`), which is the same value a query that matched no rows returns. The
+  option applies to every `group_by` and `group_by_date` terminal and to
+  `sortable: true`, and is held by the `Parse::Aggregation` that
+  `aggregate` returns, so `results`, `raw`, `count`, `first`, and
+  `result_pointers` all raise. A failed response is not cached under
+  `raise_on_error`, so calling a reader again sends a new request.
+- **NEW**: `Query#results`, `#raw`, `#result_pointers`, `#first`, and `#all`
+  accept `raise_on_error: true`, so a failed REST find raises `Parse::Error`
+  instead of returning `[]` or `nil`. When `limit: :max` paging hits a failed
+  page, the default mode still returns the rows fetched so far; under
+  `raise_on_error` the failure raises, so a partial result set is never
+  returned as if it were complete.
+- **NEW**: `raise_on_error` is also a query option. `Query#raise_on_error=`
+  sets it, and `raise_on_error: true` in a constraints hash sets it rather
+  than adding a field constraint, so the model-level shortcuts that take
+  positional constraints accept it:
+  `Song.count_distinct(:genre, :plays.gt => 100, raise_on_error: true)`,
+  `Song.distinct(:city, raise_on_error: true)`, `Song.all(...)`,
+  `Song.first(...)`, and `Song.count(...)`. A helper's own
+  `raise_on_error:` argument overrides the query setting.
+- **IMPROVED**: A failed REST aggregate in the default mode is now logged
+  through `Parse.logger` with its error code and message for every helper
+  built on `Parse::Aggregation`, including `group_by`, `sum`, and `distinct`,
+  which previously returned an empty value with no log line. `group_by_date`
+  already logged.
+
+#### Failed REST counts no longer report one row
+
+- **FIXED**: `Parse::Response` counted an error body as one result, so
+  `Query#count` returned 1 when the count request failed (for example on a
+  class-level permission denial). A failed count now returns 0, or raises
+  under `raise_on_error: true`. The query's internal count flag is also
+  restored when the request raises.
+
+#### Derived aggregations keep their routing
+
+- **FIXED**: `Aggregation#with_stages` built the new aggregation from the
+  pipeline and `verbose` setting only, dropping `mongo_direct`. A scoped
+  aggregation (session token, `acl_user`, `acl_role`, or a
+  `Parse.with_session` block) that had been routed to mongo-direct for
+  SDK-side ACL, CLP, and `protectedFields` enforcement was sent to Parse
+  Server's REST `/aggregate` endpoint with the master key after
+  `with_stages`, and returned rows without that scope. The derived
+  aggregation now keeps `mongo_direct`, `max_time_ms`, `raw_values`,
+  `raw_field_names`, `allow_internal_fields`, and `raise_on_error`.
+- **FIXED**: Stages appended with `add_stages` or `with_stages` are now
+  checked by the same pipeline validation as `aggregate`, without the
+  internal-field allowance the SDK's own ACL stages hold. An appended stage
+  that uses a denied operator or references `_rperm`, `_wperm`, `_tombstone`,
+  or a credential field raises `ArgumentError`.
+
+#### Dependency updates
+
+- **CHANGED**: Bumped locked dependencies to their latest compatible releases:
+  `connection_pool` 3.0.2 → 3.0.3, `faraday` 2.15.1 → 2.16.0, `graphql`
+  2.6.15 → 2.6.16, `mongo` 2.26.1 → 2.26.2, `rack` 3.2.8 → 3.2.9,
+  `rack-protection` 4.2.1 → 4.2.2, `redis` 6.0.0 → 6.1.1, `redis-client`
+  0.30.1 → 0.31.0, and `yard` 0.9.45 → 0.9.47. The test-only `puma` and
+  `sinatra` dependencies move 8.0.2 → 8.2.0 and 4.2.1 → 4.2.2. Rack 3.2.9
+  fixes GHSA-r243-pfwh-7rpx, GHSA-58mf-c3jj-277p, GHSA-mhj6-xc86-54m8,
+  GHSA-frgv-948x-h96g, and GHSA-f7cc-57h7-qrcg; mongo 2.26.2 fixes
+  CVE-2026-129929 (NUL characters in PLAIN authentication credentials).
+- **CHANGED**: CI actions are updated: `ruby/setup-ruby` 1.338.0 → 1.349.0,
+  `github/codeql-action` 4.39.3 → 4.39.6, and `rubygems/release-gem` 1.4.1 →
+  1.5.0.
+
+#### Credential-field and text-search oracles are refused
+
+- **FIXED**: The agent tools refused internal columns in `where:` only by
+  their database storage names (`_session_token`, `_auth_data_*`). On the
+  REST path Parse Server reads the API names, and Parse Server before 9.12.0
+  lets a non-master query filter or sort `_User` on `sessionToken` and
+  `authData` (GHSA-9v83-v857-2xf8). A session-scoped agent could therefore
+  recover session tokens and auth IDs of the users it can read, one
+  character at a time through count deltas. `where:` and `order:` now refuse
+  `sessionToken` and `authData` in camelCase, snake_case, and dot-notation
+  form (`authData.anonymous.id`) with
+  `Parse::Agent::ConstraintTranslator::ConstraintSecurityError`, whatever the
+  server version.
+- **FIXED**: A scoped mongo-direct aggregate (session token, `acl_user`,
+  `acl_role`, or a `Parse.with_session` block) now refuses `$text` and
+  `{ $meta: "textScore" }` at any depth with `Parse::MongoDB::DeniedOperator`.
+  A MongoDB text index can cover protected or unreadable fields, so a text
+  search reveals their contents through which rows match, the same leak as
+  Parse Server GHSA-cv64-vhp5-qhhv. The protectedFields checks are by field
+  name and do not see inside an index. Master-key reads and Atlas Search
+  (`$search`, which checks protected paths) are unchanged.
+
+#### Parse Server 9.12.0
+
+- **CHANGED**: The integration test stack now runs Parse Server 9.12.0
+  (previously 9.10.7). Parse Server 9.12.0 fixes GHSA-9v83-v857-2xf8, where a
+  non-master query or LiveQuery subscription could use `_User` `authData` or
+  `sessionToken` in conditions, sort order, or watch fields as an oracle to
+  recover session tokens and anonymous auth IDs. It also fixes
+  GHSA-r66f-3q22-grc4 (Google Play Games auth adapter), GHSA-43rg-r2xr-q686
+  and GHSA-f92h-3w9f-hg55 (MFA secrets in signup and LiveQuery responses),
+  GHSA-q2gf-q36j-h978 (LiveQuery on master-only classes), and several
+  event-loop and memory denial-of-service advisories. Deployments should run
+  Parse Server 9.12.0 or later. The 8.x line is not patched for most of
+  these advisories.
+
+#### Behavior Notes
+
+- `raise_on_error` defaults to `false`, so existing callers keep their empty
+  return values. The mongo-direct paths raise driver and enforcement errors in
+  both modes, as before.
+- A constraints hash key named `raise_on_error` (Symbol or String) is now
+  read as the query option. A class with a column of that name can still
+  constrain it with an operator form such as `:raise_on_error.eq => value`.
+- `add_stages` and `with_stages` now raise `ArgumentError` for an appended
+  stage that references an internal ACL column. Such a stage previously ran
+  unchecked.
+- Parse Server 9.12.0 refuses non-master conditions and sort keys on `_User`
+  `authData` and `sessionToken` with error 119, refuses a nested `__op` in a
+  field value with error 121, and no longer returns a session token when one
+  user's password is changed by another user or the master key. Further
+  security fixes, including GHSA-cv64-vhp5-qhhv (protected fields reachable
+  through MongoDB `$text`), are in the 9.12.1 prereleases and are not yet in a
+  stable release; after upgrading to 9.12.1, set
+  `requestComplexity.allowTextSearch: false` if non-master callers do not use
+  text search.
+- The `:field.text_search` constraint and other `$text` queries still work
+  on REST queries and on master-key mongo-direct reads. A scoped mongo-direct read
+  that used them now raises `Parse::MongoDB::DeniedOperator`; use Atlas
+  Search, or run that read with master authority.
+- Faraday 2.16 rebuilt `Faraday::SSLOptions` on keyword accessors, so the
+  positional form `Faraday::SSLOptions.new(false)` no longer sets `verify`.
+  The client's refusal to disable TLS verification is unchanged and still
+  rejects `verify: false`, `verify_mode: VERIFY_NONE`, and
+  `verify_hostname: false` in a Hash or an `SSLOptions` built with `.from`.
+
+#### Code Example
+
+```ruby
+# Raises Parse::Error (with #code) if the aggregation fails; {} means no rows.
+Post.query(:published => true)
+    .group_by_date(:created_at, :day, timezone: "America/New_York", raise_on_error: true)
+    .count
+
+Post.query.sum(:view_count, raise_on_error: true)
+Post.count_distinct(:category, :published => true, raise_on_error: true)
+Post.query(:published => true, raise_on_error: true).results
+Post.query.aggregate(pipeline, raise_on_error: true).results
+```
+
 ### 5.8.5
 
 A security patch for the 2026 Rack and ActiveSupport advisories. It raises the
@@ -2655,7 +2819,7 @@ now retry under the same idempotency rules as read timeouts.
   endpoint Parse Server can reach and to have registered the hooks. Where it is
   unregistered or unreachable, the TTL is the only bound on staleness.
 
-### Code Example
+#### Code Example
 
 ```ruby
 # The SDK's own cache on database 0, Parse Server's cache read-only on 1.
@@ -2896,7 +3060,7 @@ view.clear(family: :cache, tenant: "acme")
   with a message pointing at a self-hosted `base_url:` or
   `Parse::Embeddings::LocalHTTP`, and remains usable through either.
 
-### Code Example
+#### Code Example
 
 ```ruby
 # Endpoint inferred from the key prefix — no base_url needed.

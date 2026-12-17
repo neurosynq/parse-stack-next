@@ -1830,6 +1830,14 @@ module Parse
             pipeline, collection_name, resolution,
           )
 
+          # `$text` matches against the class's text index, which may cover
+          # protectedFields or fields the scope cannot read, so a text
+          # search reveals their contents through which rows match (the
+          # same leak as Parse Server GHSA-cv64-vhp5-qhhv). The key-based
+          # protected-field checks above cannot see inside an index, so
+          # refuse `$text` and its `textScore` for every non-master scope.
+          refuse_scoped_text_search!(pipeline) unless resolution.master?
+
           pipeline = Parse::LookupRewriter.auto_rewrite(
             pipeline, class_name: collection_name, enabled: rewrite_lookups,
           )
@@ -2893,6 +2901,31 @@ module Parse
         nil
       rescue Parse::PipelineSecurity::Error => e
         raise DeniedOperator, e.message
+      end
+
+      # Raise {DeniedOperator} when a pipeline uses `$text` or reads
+      # `{ $meta: "textScore" }` at any depth, including inside `$lookup`,
+      # `$facet` and `$unionWith` sub-pipelines.
+      # @param node [Object] a pipeline, stage, or nested value.
+      # @raise [DeniedOperator]
+      def refuse_scoped_text_search!(node)
+        case node
+        when Hash
+          node.each do |k, v|
+            key = k.to_s
+            if key == "$text" || (key == "$meta" && v.to_s == "textScore")
+              raise DeniedOperator,
+                    "#{key == "$text" ? "$text" : "$meta textScore"} is not allowed on a " \
+                    "scoped mongo-direct read: a text index can cover fields the scope " \
+                    "cannot read. Use Atlas Search, which checks protected paths, or run " \
+                    "the read with master authority."
+            end
+            refuse_scoped_text_search!(v)
+          end
+        when Array
+          node.each { |v| refuse_scoped_text_search!(v) }
+        end
+        nil
       end
     end
 

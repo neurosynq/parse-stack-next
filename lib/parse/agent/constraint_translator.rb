@@ -91,6 +91,13 @@ module Parse
       # - Exact names (lowercased storage form and camelCase API form)
       # - A prefix that catches per-provider columns stored as
       #   `_auth_data_facebook`, `_auth_data_google`, etc.
+      # - The REST names `sessionToken` and `authData`. Parse Server before
+      #   9.12.0 lets a non-master query constrain or sort `_User` on these
+      #   (GHSA-9v83-v857-2xf8), so a session-scoped agent on the REST path
+      #   could recover tokens and auth IDs of the users it can read. A
+      #   dot-notation key such as `authData.anonymous.id` is checked by its
+      #   root, and the key is checked both as given and in its wire form,
+      #   so `session_token` and `auth_data` are refused too.
       #
       # Mirrored in Parse::PipelineSecurity::INTERNAL_FIELDS_DENYLIST so
       # the aggregate pipeline path is covered independently (the two
@@ -102,6 +109,7 @@ module Parse
         _failed_login_count _account_lockout_expires_at
         _rperm _wperm
         _auth_data
+        sessionToken authData
       ].freeze
 
       # Prefix-based check (catches _auth_data_facebook, _auth_data_google, …).
@@ -183,6 +191,16 @@ module Parse
         true
       rescue ConstraintSecurityError, InvalidOperatorError
         false
+      end
+
+      # Refuse a sort field that names an internal or credential column. A
+      # sort on such a field reveals its value through row order, the same
+      # oracle a where: constraint gives.
+      # @param fields [Array<String>] field names from an `order:` value.
+      # @raise [ConstraintSecurityError] for a denied field.
+      def assert_order_fields_permitted!(fields)
+        Array(fields).each { |f| assert_where_key_permitted!(f.to_s) }
+        nil
       end
 
       private
@@ -581,8 +599,14 @@ module Parse
         return if key.start_with?("$") # operators handled separately
 
         k = key.to_s
-        if DENIED_WHERE_KEYS.include?(k) ||
-           DENIED_WHERE_KEY_PREFIXES.any? { |prefix| k.start_with?(prefix) }
+        candidates = [k, k.split(".", 2).first]
+        wire = begin
+            columnize(k)
+          rescue StandardError
+            nil
+          end
+        candidates.push(wire, wire.split(".", 2).first) if wire.is_a?(String)
+        if candidates.any? { |c| denied_field_name?(c) }
           raise ConstraintSecurityError.new(
             "SECURITY: Field key '#{k}' is an internal Parse Server column and " \
             "must not appear in a where: constraint. Querying against this field " \
@@ -592,6 +616,13 @@ module Parse
             reason: :denied_internal_field,
           )
         end
+      end
+
+      # @param name [String]
+      # @return [Boolean] true when the name is a denied internal column.
+      def denied_field_name?(name)
+        DENIED_WHERE_KEYS.include?(name) ||
+          DENIED_WHERE_KEY_PREFIXES.any? { |prefix| name.start_with?(prefix) }
       end
 
       # Validate an operator is allowed (strict whitelist enforcement).

@@ -202,7 +202,10 @@ module Parse
         @count = h[COUNT] || @result.count
       else
         @result = h
-        @count = 1
+        # A single object counts as one result. An error body
+        # (`{"code" => ..., "error" => ...}`) is not a result: counting it as
+        # 1 made a failed count query report one matching row.
+        @count = success? ? 1 : 0
       end
     end
 
