@@ -144,7 +144,7 @@ GEM
       rqrcode_core (~> 2.0)
     rqrcode_core (2.1.0)
     ruby-progressbar (1.13.0)
-    rufo (0.18.2)
+    rufo (0.18.3)
     securerandom (0.4.1)
     sinatra (4.2.2)
       logger (>= 1.6.0)
@@ -262,7 +262,7 @@ CHECKSUMS
   rqrcode (3.2.0) sha256=64c1494ca6bb67d731330f38b50e3fd09eeab4f5dcd04b608e21218d1d0b9542
   rqrcode_core (2.1.0) sha256=f303b85df89c1b8fc5ee8dc19808c9dc4330e6329b660d99d4a8cbb36ca13051
   ruby-progressbar (1.13.0) sha256=80fc9c47a9b640d6834e0dc7b3c94c9df37f08cb072b7761e4a71e22cff29b33
-  rufo (0.18.2) sha256=f279bea838aae7cd51149413a2dfa3383044b1c93f1469ceaddd1ca3824fc46f
+  rufo (0.18.3) sha256=4869887f3137477d4c299a1a422a91be6991e17b5b4ee646c7aecaaff3833ed3
   securerandom (0.4.1) sha256=cc5193d414a4341b6e225f0cb4446aceca8e50d5e1888743fac16987638ea0b1
   sinatra (4.2.2) sha256=3a0e63c600eb65d7ad6fa0d597a9533f2870d1862cc63ab7b0f7f0ad449ad42f
   thor (1.5.0) sha256=e3a9e55fe857e44859ce104a84675ab6e8cd59c650a49106a05f55f136425e73
