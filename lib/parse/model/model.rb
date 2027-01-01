@@ -183,7 +183,9 @@ module Parse
       def live_model?(klass)
         name = klass.name
         return false unless name.is_a?(String) && !name.empty?
-        scope = Object
+        # `::Object`, not `Object`: inside `module Parse` the bare constant
+        # resolves to Parse::Object, which holds no top-level model constants.
+        scope = ::Object
         name.split("::").each do |part|
           return false if scope.autoload?(part)
           return false unless scope.const_defined?(part, false)

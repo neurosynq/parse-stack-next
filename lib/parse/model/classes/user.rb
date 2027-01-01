@@ -1166,8 +1166,11 @@ module Parse
     def self.assert_create_body_safe!(body)
       return unless body.is_a?(Hash)
       unsafe = body.each_key.select do |k|
-        ks = k.is_a?(String) ? k.to_sym : k
-        UNSAFE_CREATE_KEYS.include?(ks)
+        # Match on the segment before the first dot, so a dot-notation key
+        # such as "authData.facebook" is refused like the bare key, and
+        # refuse the `_auth_data_<provider>` storage columns.
+        head = k.to_s.split(".", 2).first.to_s
+        UNSAFE_CREATE_KEYS.include?(head.to_sym) || head.start_with?("_auth_data")
       end
       unless unsafe.empty?
         raise ArgumentError,

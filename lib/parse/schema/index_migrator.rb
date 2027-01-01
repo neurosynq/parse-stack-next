@@ -32,7 +32,7 @@ module Parse
       # in `parse_managed:` for transparency.
       #
       # **Coverage is not forward-compatible.** This list reflects the
-      # indexes Parse Server auto-creates as of Parse Server 7.x. Any
+      # indexes Parse Server auto-creates as of Parse Server 9.12. Any
       # future Parse Server release that adds a new managed index will
       # cause that index to be classified as an orphan and be eligible
       # for drop under `DROP=true`. Operators upgrading Parse Server
@@ -51,11 +51,22 @@ module Parse
         /\Aemail_1\z/,
         /\Ausername_1\z/,
         /\A_session_token_/,
-        /\A_email_verify_token_/,
-        /\A_perishable_token_/,
+        # Parse Server names these two exactly `_email_verify_token` and
+        # `_perishable_token`; the suffixed form covers older variants.
+        /\A_email_verify_token(_|\z)/,
+        /\A_perishable_token(_|\z)/,
         /\A_account_lockout_/,
         /\Acase_insensitive_/,
+        # Unique sparse index per auth provider on `_User`.
+        /\A_auth_data_.+_id\z/,
       ].freeze
+
+      # Parse-Server-owned indexes whose names are too generic to match on
+      # every collection. Each list applies only to the named collection.
+      PARSE_MANAGED_INDEX_PATTERNS_BY_COLLECTION = {
+        "_Role" => [/\Aname_1\z/].freeze,
+        "_Idempotency" => [/\AreqId_1\z/, /\Attl\z/].freeze,
+      }.freeze
 
       attr_reader :model_class
 
@@ -107,7 +118,7 @@ module Parse
       def plan_for(collection)
         existing = fetch_existing_indexes(collection)
         declared = declarations_for(collection)
-        managed, ours = partition_parse_managed(existing)
+        managed, ours = partition_parse_managed(existing, collection)
         to_create, in_sync, conflicts = diff_declarations(declared, ours)
         declared_names = declared.map { |d| d[:options][:name] }.compact.to_set
         declared_sigs = declared.map { |d| key_sig(d[:keys]) }.to_set
@@ -225,10 +236,12 @@ module Parse
         Parse::MongoDB.indexes(collection)
       end
 
-      def partition_parse_managed(existing)
+      def partition_parse_managed(existing, collection = nil)
+        scoped = PARSE_MANAGED_INDEX_PATTERNS_BY_COLLECTION.fetch(collection.to_s, [])
+        patterns = PARSE_MANAGED_INDEX_PATTERNS + scoped
         managed, ours = existing.partition do |idx|
           name = idx["name"] || idx[:name]
-          PARSE_MANAGED_INDEX_PATTERNS.any? { |re| re.match?(name.to_s) }
+          patterns.any? { |re| re.match?(name.to_s) }
         end
         [managed, ours]
       end

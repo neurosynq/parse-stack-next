@@ -327,6 +327,34 @@ class IndexMigratorTest < Minitest::Test
     end
   end
 
+  def test_server_owned_user_indexes_are_parse_managed
+    names = %w[_id_ username_1 email_1 case_insensitive_username case_insensitive_email
+               _email_verify_token _perishable_token _auth_data_facebook_id _auth_data_apple_id]
+    existing = names.map { |n| { "name" => n, "key" => { n => 1 } } }
+    migrator = Parse::Schema::IndexMigrator.new(MgCar)
+    managed, ours = migrator.send(:partition_parse_managed, existing, "_User")
+    assert_equal names.sort, managed.map { |i| i["name"] }.sort
+    assert_empty ours
+  end
+
+  def test_generic_server_index_names_are_managed_only_on_their_collection
+    existing = %w[name_1 reqId_1 ttl].map { |n| { "name" => n, "key" => { n => 1 } } }
+    migrator = Parse::Schema::IndexMigrator.new(MgCar)
+    names = ->(list) { list.map { |i| i["name"] } }
+
+    managed, ours = migrator.send(:partition_parse_managed, existing, "_Role")
+    assert_equal %w[name_1], names.call(managed)
+    assert_equal %w[reqId_1 ttl], names.call(ours)
+
+    managed, ours = migrator.send(:partition_parse_managed, existing, "_Idempotency")
+    assert_equal %w[reqId_1 ttl], names.call(managed)
+    assert_equal %w[name_1], names.call(ours)
+
+    managed, ours = migrator.send(:partition_parse_managed, existing, "MgCar")
+    assert_empty managed
+    assert_equal %w[name_1 reqId_1 ttl], names.call(ours)
+  end
+
   def test_plan_reports_capacity_math
     with_stubbed_indexes([{ "name" => "_id_", "key" => { "_id" => 1 } }]) do
       p = Parse::Schema::IndexMigrator.new(MgCar).plan["MgCar"]

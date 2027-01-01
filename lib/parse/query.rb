@@ -414,17 +414,17 @@ module Parse
         # Re-entrant call for the table already in scope: the block either
         # belongs to the caller that opened it or is internal.
         return blk if table == (outer && outer.open ? outer.scope.table : nil)
-        wrapped = proc do |*args, &inner|
+        # Keywords are forwarded explicitly; Proc#ruby2_keywords is deprecated
+        # as of Ruby 4.1.
+        proc do |*args, **kwargs, &inner|
           scoped = Fiber[FIELD_ALIAS_SCOPE_KEY]
           Fiber[FIELD_ALIAS_SCOPE_KEY] = outer
           begin
-            blk.call(*args, &inner)
+            blk.call(*args, **kwargs, &inner)
           ensure
             Fiber[FIELD_ALIAS_SCOPE_KEY] = scoped
           end
         end
-        wrapped.ruby2_keywords
-        wrapped
       end
 
       # The explicit remote names a model declares: every `field_map` entry

@@ -746,6 +746,24 @@ class SecurityHardeningTest < Minitest::Test
     assert_match(/authData/i, err.message)
   end
 
+  def test_user_create_refuses_dot_notation_authData
+    [{ "authData.facebook" => { "id" => "victim_fb" } },
+     { :"authData.facebook.id" => "victim_fb" },
+     { "auth_data.facebook" => { "id" => "victim_fb" } },
+     { "_auth_data_facebook" => { "id" => "victim_fb" } },
+     { "objectId.x" => "victim_id" }].each do |extra|
+      body = { "username" => "x", "password" => "y" }.merge(extra)
+      assert_raises(ArgumentError, "expected #{extra.keys.inspect} to be refused") do
+        Parse::User.assert_create_body_safe!(body)
+      end
+    end
+  end
+
+  def test_user_create_allows_fields_that_only_resemble_unsafe_keys
+    body = { username: "alice", password: "p", "identity" => "a", "authDataNote" => "b", "profile.id" => "c" }
+    Parse::User.assert_create_body_safe!(body)
+  end
+
   def test_user_create_safe_with_only_username_password
     body = { username: "alice", password: "p" }
     Parse::User.assert_create_body_safe!(body)
