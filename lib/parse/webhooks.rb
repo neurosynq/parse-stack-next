@@ -1480,7 +1480,9 @@ module Parse
           return response.finish
         end
         request.body.rewind
-        body_str = request.body.read(MAX_BODY_BYTES + 1).to_s
+        # `read` returns nil for an empty body and `nil.to_s` is frozen, so
+        # take an unfrozen copy before the encoding is retagged below.
+        body_str = +request.body.read(MAX_BODY_BYTES + 1).to_s
         if body_str.bytesize > MAX_BODY_BYTES
           response.write error("Payload too large.")
           return response.finish

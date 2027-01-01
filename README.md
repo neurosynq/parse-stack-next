@@ -1821,17 +1821,16 @@ fb_auth[:expiration_date] = "2025-02-21T23:49:36.353Z"
 user = Parse::User.autologin_service(:facebook, fb_auth)
 ```
 
-You may also combine both approaches of signing up a new user with a third-party service and set additional custom fields. For this, use the method `Parse::User.create`.
+You may also combine both approaches of signing up a new user with a third-party service and set additional custom fields. For this, pass the fields as `body:`. `Parse::User.create` refuses an `authData` key, so the auth data always goes through `autologin_service`.
 
 ```ruby
 # or to signup a user with additional data, but linked to Facebook
 data = {
   username: "johnsmith",
   name: "John",
-  email: "user@example.com",
-  authData: { facebook: fb_auth }
+  email: "user@example.com"
 }
-user = Parse::User.create data
+user = Parse::User.autologin_service(:facebook, fb_auth, body: data)
 ```
 
 #### Login and Sessions
@@ -3146,7 +3145,7 @@ end
 
 ### Transaction Features
 - **Atomic operations**: All operations succeed or all fail with rollback
-- **Automatic retries**: Conflicts (error 251), which Parse Server reports only after rolling back, are retried up to `retries:` times
+- **Automatic retries**: Conflicts (error 251), which Parse Server reports only after rolling back, are resubmitted until the transaction has been attempted `retries:` times (5 by default)
 - **Opt-in retry on HTTP 500**: A bare HTTP 500 is not retried unless `retry_server_errors: true` is passed. Parse Server answers both an aborted transaction and a failed commit this way, and a commit can fail after it was applied, so a resend can apply the transaction twice. Enable it only for writes that are safe to repeat
 - **Mixed operations**: Support create, update, and delete operations in single transaction
 - **Error handling**: Comprehensive error handling with meaningful exception messages

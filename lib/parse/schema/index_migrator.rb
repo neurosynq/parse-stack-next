@@ -245,9 +245,24 @@ module Parse
         patterns = PARSE_MANAGED_INDEX_PATTERNS + scoped
         managed, ours = existing.partition do |idx|
           name = idx["name"] || idx[:name]
-          patterns.any? { |re| re.match?(name.to_s) }
+          patterns.any? { |re| re.match?(name.to_s) } || server_created_special_index?(idx)
         end
         [managed, ours]
+      end
+
+      # Geo and text indexes Parse Server creates on demand for a field:
+      # `<field>_2d` when a geo query finds no index, `<field>_2dsphere` for
+      # a Polygon field, and `<field>_text` for a `$text` query. They are
+      # recognized by the server's name together with the matching key type,
+      # so a differently named index of the same type stays ours.
+      def server_created_special_index?(idx)
+        name = (idx["name"] || idx[:name]).to_s
+        key = idx["key"] || idx[:key] || {}
+        pairs = key.map { |k, v| [k.to_s, v.to_s] }
+        return true if name.end_with?("_text") && pairs.include?(["_fts", "text"])
+        return false unless pairs.size == 1
+        field, type = pairs.first
+        %w[2d 2dsphere].include?(type) && name == "#{field}_#{type}"
       end
 
       def diff_declarations(declared, existing)
@@ -278,6 +293,18 @@ module Parse
               key_sig(i["key"] || i[:key]) == decl_sig && !collated?(i)
             end
             target = candidates.find { |i| options_match?(decl, i) } || candidates.first
+            # No usable index with these keys, but another index (a collated
+            # one, or one with other keys) may already hold the name MongoDB
+            # would generate. Creating the declaration would then fail, so
+            # report it as a conflict.
+            if target.nil?
+              wanted = named || default_index_name(decl[:keys])
+              holder = existing.find { |i| (i["name"] || i[:name]) == wanted }
+              if holder
+                conflicts << { declared: decl, existing: serialize_existing(holder) }
+                next
+              end
+            end
           end
 
           if target.nil?
@@ -294,7 +321,14 @@ module Parse
 
       def key_sig(keys)
         return [] if keys.nil?
-        keys.map { |k, v| [k.to_s, v] }
+        # Directions are normalized to Integer: an index created from a shell
+        # can store 1.0, and the orphan check compares signatures with `eql?`.
+        keys.map { |k, v| [k.to_s, v.is_a?(Numeric) ? v.to_i : v] }
+      end
+
+      # The name MongoDB generates for an index created without one.
+      def default_index_name(keys)
+        key_sig(keys).map { |k, v| "#{k}_#{v}" }.join("_")
       end
 
       def options_match?(decl, idx)

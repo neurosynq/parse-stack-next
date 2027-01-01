@@ -64,9 +64,40 @@ creates on its own classes, refuses dot-notation `authData` keys in
   case-insensitive username and email indexes, never satisfies a declaration.
   When several existing indexes have the declared keys, one with matching
   options is preferred over the first found. Conflict reports include the
-  existing index's TTL and collation.
-- **CHANGED**: The test stack and documentation name Parse Server 9.12.0 as the
-  pinned release.
+  existing index's TTL and collation. `Parse::MongoDB.create_index` applies
+  the same collation rule, so plan and apply agree.
+- **FIXED**: `IndexMigrator` could list an index as both in sync and an
+  orphan when its key direction was stored as `1.0`, which made it a candidate
+  for removal under `DROP=true`. Key directions are now normalized before
+  comparison.
+- **FIXED**: `Parse::User.create` sent a non-Hash body, such as a raw JSON
+  String, without inspecting it. It now raises `ArgumentError` for a body that
+  is not a Hash, as does `Parse::User.autologin_service` for its `body:`
+  argument, which previously failed with `NoMethodError`.
+- **FIXED**: `IndexMigrator` reported the geo and text indexes Parse Server
+  creates on demand (`<field>_2d`, `<field>_2dsphere` and `<field>_text`) as
+  orphans, which made them candidates for removal under `DROP=true`. An index
+  with one of those names and the matching key type is now classified as
+  Parse-managed. A `mongo_geo_index` declaration still matches its
+  `<field>_2dsphere` index and is reported in sync.
+- **FIXED**: The server-controlled keys stripped from a sign-up body
+  (`emailVerified` and the internal `_User` columns) were matched as exact
+  keys. They are now matched on the segment before the first dot.
+- **FIXED**: `Parse::MongoDB.create_index` compared an existing index to the
+  requested one without regard to field order or to an existing TTL, so it
+  could report a compound index with its fields in another order, or a TTL
+  index, as already present. Keys are now compared in order and the TTL in
+  both directions, consistent with the planner.
+- **FIXED**: `IndexMigrator` queued a declaration for creation when another
+  index, such as a collated one, already held the name MongoDB would generate
+  for it. That is now reported as a conflict.
+- **FIXED**: A webhook request with an empty body raised `FrozenError` while
+  the body was read.
+- **FIXED**: The README federated sign-up example passed `authData` to
+  `Parse::User.create`, which is refused. It now uses
+  `Parse::User.autologin_service` with `body:`.
+- **CHANGED**: `README.md` and `docs/TEST_SERVER.md` name Parse Server 9.12.0
+  as the pinned release, matching the test stack pin that moved in 5.8.6.
 - **CHANGED**: The README transaction section no longer states that every
   failed transaction was rolled back. It now separates conflicts (error 251,
   rolled back and retried automatically) from a bare HTTP 500 (outcome
@@ -93,6 +124,8 @@ creates on its own classes, refuses dot-notation `authData` keys in
 - `Parse::User.create` now raises `ArgumentError` for a body with a key whose
   first dot-separated segment is `authData`, `auth_data`, `objectId` or `id`,
   or that starts with `_auth_data`.
+- `Parse::User.create` and `Parse::User.autologin_service` raise
+  `ArgumentError` for a body that is not a Hash.
 - `Parse::User.autologin_service` now raises the same `ArgumentError` when its
   `body:` argument contains one of those keys. The `authData` it builds from
   its own arguments is unaffected.

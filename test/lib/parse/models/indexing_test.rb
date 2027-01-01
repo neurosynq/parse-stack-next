@@ -358,13 +358,13 @@ class IndexMigratorTest < Minitest::Test
   class MgMember < Parse::Object
     parse_class "MgMember"
     property :email, :string
-    mongo_index :email, unique: true
+    mongo_index :email, unique: true, sparse: true
   end
 
   def test_declared_index_matching_a_parse_managed_index_is_in_sync
     with_stubbed_indexes([
       { "name" => "_id_", "key" => { "_id" => 1 } },
-      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true },
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true, "sparse" => true },
     ]) do
       p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
       assert_empty p[:to_create]
@@ -431,14 +431,71 @@ class IndexMigratorTest < Minitest::Test
 
   def test_key_match_prefers_the_index_with_matching_options
     with_stubbed_indexes([
-      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true, "sparse" => true },
       { "name" => "email_dense", "key" => { "email" => 1 }, "unique" => true },
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true, "sparse" => true },
     ]) do
       p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
       assert_equal 1, p[:in_sync].size
       assert_empty p[:conflicts]
       assert_empty p[:to_create]
     end
+  end
+
+  def test_float_key_direction_is_in_sync_and_not_an_orphan
+    with_stubbed_indexes([
+      { "name" => "legacy_email", "key" => { "email" => 1.0 }, "unique" => true, "sparse" => true },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_equal 1, p[:in_sync].size
+      assert_empty p[:orphans]
+    end
+  end
+
+  def test_writer_does_not_treat_a_collated_index_as_existing
+    collated = [{ "name" => "case_insensitive_email", "key" => { "email" => 1 }, "sparse" => true,
+                  "collation" => { "locale" => "en_US", "strength" => 2 } }]
+    plain = [{ "name" => "email_1", "key" => { "email" => 1 }, "sparse" => true }]
+    args = { name: nil, unique: false, sparse: true, partial_filter: nil, expire_after: nil }
+    refute Parse::MongoDB.send(:index_matches?, collated, { email: 1 }, **args)
+    assert Parse::MongoDB.send(:index_matches?, plain, { email: 1 }, **args)
+  end
+
+  def test_writer_compares_compound_key_order_and_ttl
+    args = { name: nil, unique: false, sparse: false, partial_filter: nil, expire_after: nil }
+    reversed = [{ "name" => "b_1_a_1", "key" => { "b" => 1, "a" => 1 } }]
+    refute Parse::MongoDB.send(:index_matches?, reversed, { a: 1, b: 1 }, **args)
+    assert Parse::MongoDB.send(:index_matches?, reversed, { b: 1, a: 1.0 }, **args)
+
+    ttl = [{ "name" => "ttl", "key" => { "expire" => 1 }, "expireAfterSeconds" => 0 }]
+    refute Parse::MongoDB.send(:index_matches?, ttl, { expire: 1 }, **args)
+    assert Parse::MongoDB.send(:index_matches?, ttl, { expire: 1 }, **args.merge(expire_after: 0))
+  end
+
+  def test_collated_index_holding_the_generated_name_is_a_conflict
+    with_stubbed_indexes([
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true, "sparse" => true,
+        "collation" => { "locale" => "en_US", "strength" => 2 } },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_empty p[:to_create]
+      assert_empty p[:in_sync]
+      assert_equal 1, p[:conflicts].size
+      assert_equal "email_1", p[:conflicts].first[:existing][:name]
+    end
+  end
+
+  def test_server_created_geo_and_text_indexes_are_parse_managed
+    existing = [
+      { "name" => "loc_2d", "key" => { "loc" => "2d" } },
+      { "name" => "area_2dsphere", "key" => { "area" => "2dsphere" } },
+      { "name" => "title_text", "key" => { "_fts" => "text", "_ftsx" => 1 } },
+      { "name" => "my_geo", "key" => { "loc" => "2dsphere" } },
+      { "name" => "note_text", "key" => { "note_text" => 1 } },
+    ]
+    migrator = Parse::Schema::IndexMigrator.new(MgCar)
+    managed, ours = migrator.send(:partition_parse_managed, existing, "MgCar")
+    assert_equal %w[loc_2d area_2dsphere title_text], managed.map { |i| i["name"] }
+    assert_equal %w[my_geo note_text], ours.map { |i| i["name"] }
   end
 
   def test_plan_reports_capacity_math

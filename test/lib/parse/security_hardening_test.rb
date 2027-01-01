@@ -820,6 +820,40 @@ class SecurityHardeningTest < Minitest::Test
     assert_equal({ facebook: { id: "x" } }, fake.bodies.first[:authData])
   end
 
+  def test_user_create_refuses_non_hash_body
+    fake = CapturingUserClient.new
+    Parse::User.stub(:client, fake) do
+      raw = '{"username":"x","password":"y","authData":{"facebook":{"id":"v"}}}'
+      assert_raises(ArgumentError) { Parse::User.create(raw) }
+      assert_raises(ArgumentError) { Parse::User.create([{ authData: {} }]) }
+      assert_raises(ArgumentError) { Parse::User.autologin_service(:facebook, { id: "x" }, body: raw) }
+      assert_raises(ArgumentError) do
+        Parse::User.autologin_service(:facebook, { id: "x" }, body: { "authData" => { twitter: { id: "v" } } })
+      end
+    end
+    assert_empty fake.bodies
+  end
+
+  def test_webhook_empty_body_returns_an_error_response
+    require "rack/mock"
+    saved = Parse::Webhooks.key
+    Parse::Webhooks.key = "empty-body-key"
+    res = Rack::MockRequest.new(Parse::Webhooks).post(
+      "/", "CONTENT_TYPE" => "application/json",
+           "HTTP_X_PARSE_WEBHOOK_KEY" => "empty-body-key", input: "",
+    )
+    assert_match(/Invalid payload format/, res.body)
+  ensure
+    Parse::Webhooks.key = saved
+  end
+
+  def test_strip_server_controlled_keys_matches_dot_notation
+    body = { "username" => "a", "emailVerified.x" => true, :"_hashed_password.y" => "h",
+             "emailVerifiedNote" => "kept" }
+    Parse::User.strip_server_controlled_keys!(body)
+    assert_equal %w[emailVerifiedNote username], body.keys.map(&:to_s).sort
+  end
+
   def test_create_without_body_checks_is_private
     assert_raises(NoMethodError) { Parse::User.create_without_body_checks({}) }
   end

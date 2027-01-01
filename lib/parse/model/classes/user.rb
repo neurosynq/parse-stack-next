@@ -1093,7 +1093,7 @@ module Parse
     #
     # Mass-assignment of `authData`/`auth_data`/`objectId` is refused. If you
     # intend to create-or-login a user via federated identity, use
-    # {.autologin_service} or {.link_or_create_with_auth_data}. Passing
+    # {.autologin_service}. Passing
     # those keys directly bypasses the SDK's federated-identity wrapper
     # and risks returning a victim's sessionToken to whoever submitted
     # the request.
@@ -1103,7 +1103,7 @@ module Parse
     #   signup. Off by default: a master-key signup returns no session token
     #   and bypasses the `_User` create CLP. Pass `true` only for admin
     #   provisioning that needs that bypass.
-    # @raise [ArgumentError] If `body` contains `authData`/`auth_data`/`objectId` — use {.autologin_service} for federated flows.
+    # @raise [ArgumentError] If `body` is not a Hash, or contains `authData`/`auth_data`/`objectId`. Use {.autologin_service} for federated flows.
     # @raise [Parse::Error::UsernameMissingError] If username is missing.
     # @raise [Parse::Error::PasswordMissingError] If password is missing.
     # @raise [Parse::Error::UsernameTakenError] If the username has already been taken.
@@ -1160,9 +1160,10 @@ module Parse
     # @return [Hash, Object] the same `body` object, mutated.
     def self.strip_server_controlled_keys!(body)
       return body unless body.is_a?(Hash)
-      SERVER_CONTROLLED_KEYS.each do |k|
-        body.delete(k)
-        body.delete(k.to_s)
+      # Compared on the segment before the first dot, as in
+      # {.assert_create_body_safe!}, so "emailVerified.x" is stripped too.
+      body.delete_if do |k, _|
+        SERVER_CONTROLLED_KEYS.include?(k.to_s.split(".", 2).first.to_s.to_sym)
       end
       body
     end
@@ -1173,7 +1174,12 @@ module Parse
     # {.autologin_service} runs this on the caller's fields before adding
     # the `authData` it builds from its own arguments.
     def self.assert_create_body_safe!(body)
-      return unless body.is_a?(Hash)
+      unless body.is_a?(Hash)
+        # A String or other non-Hash body can't be inspected key by key, and
+        # a raw JSON string would reach the server unchecked.
+        raise ArgumentError,
+              "Parse::User.create expects a Hash of fields; got #{body.class}."
+      end
       unsafe = body.each_key.select do |k|
         # Match on the segment before the first dot, so a dot-notation key
         # such as "authData.facebook" is refused like the bare key, and

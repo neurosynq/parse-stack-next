@@ -1081,21 +1081,36 @@ module Parse
 
       # Whether the existing index list contains an entry matching the
       # requested spec. Compared by key signature first (canonical
-      # ordering), then by the small set of options that meaningfully
+      # ordering, field order included), then by the small set of options that meaningfully
       # change index semantics (`unique`, `sparse`, `partialFilterExpression`,
       # `expireAfterSeconds`). When `name:` is supplied, the existing
-      # index's name must also match.
+      # index's name must also match. An index with a non-simple collation
+      # never matches.
       def index_matches?(existing, keys, name:, unique:, sparse:, partial_filter:, expire_after:)
         existing.any? do |idx|
-          ex_keys = stringify_keys(idx["key"] || idx[:key])
-          next false unless ex_keys == stringify_keys(keys)
+          # Compared as ordered pairs: field order is part of a compound
+          # index, and Hash equality ignores it.
+          next false unless ordered_key_sig(idx["key"] || idx[:key]) == ordered_key_sig(keys)
           next false if name && (idx["name"] || idx[:name]) != name
+          # An index with its own collation does not serve simple-collation
+          # queries, so it is not the requested index.
+          collation = idx["collation"] || idx[:collation]
+          if collation && !collation.empty?
+            next false if (collation["locale"] || collation[:locale]).to_s != "simple"
+          end
           next false if !!unique != (idx["unique"] == true)
           next false if !!sparse != (idx["sparse"] == true)
           next false if (partial_filter || nil) != (idx["partialFilterExpression"] || nil)
-          next false if expire_after && idx["expireAfterSeconds"] != expire_after
+          # Both directions: a request without a TTL is not satisfied by an
+          # existing TTL index.
+          next false if expire_after&.to_f != idx["expireAfterSeconds"]&.to_f
           true
         end
+      end
+
+      def ordered_key_sig(keys)
+        return [] if keys.nil?
+        keys.map { |k, v| [k.to_s, v.is_a?(Numeric) ? v.to_i : v] }
       end
 
       def stringify_keys(hash)
