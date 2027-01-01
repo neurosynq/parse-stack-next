@@ -126,9 +126,14 @@ module Parse
         to_create, in_sync, conflicts = diff_declarations(declared, existing)
         declared_names = declared.map { |d| d[:options][:name] }.compact.to_set
         declared_sigs = declared.map { |d| key_sig(d[:keys]) }.to_set
+        # An index reported as a conflict is left for the operator to
+        # resolve, so it is never an orphan, including one that conflicts
+        # only by holding a declaration's generated name.
+        conflict_names = conflicts.map { |c| c[:existing][:name] }.compact.to_set
         orphans = ours.reject do |idx|
           declared_sigs.include?(key_sig(idx["key"] || idx[:key])) ||
-            declared_names.include?(idx["name"] || idx[:name])
+            declared_names.include?(idx["name"] || idx[:name]) ||
+            conflict_names.include?(idx["name"] || idx[:name])
         end
 
         max = Parse::Core::Indexing::MAX_INDEXES_PER_COLLECTION

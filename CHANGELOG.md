@@ -90,7 +90,8 @@ creates on its own classes, refuses dot-notation `authData` keys in
   both directions, consistent with the planner.
 - **FIXED**: `IndexMigrator` queued a declaration for creation when another
   index, such as a collated one, already held the name MongoDB would generate
-  for it. That is now reported as a conflict.
+  for it. That is now reported as a conflict, and an index reported as a
+  conflict is never also listed as an orphan.
 - **FIXED**: A webhook request with an empty body raised `FrozenError` while
   the body was read.
 - **FIXED**: The README federated sign-up example passed `authData` to

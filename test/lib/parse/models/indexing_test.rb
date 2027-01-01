@@ -498,6 +498,54 @@ class IndexMigratorTest < Minitest::Test
     assert_equal %w[my_geo note_text], ours.map { |i| i["name"] }
   end
 
+  class MgTag < Parse::Object
+    parse_class "MgTag"
+    property :label, :string
+    mongo_index :label
+  end
+
+  CONFLICT_BY_NAME_INDEXES = [
+    { "name" => "label_1", "key" => { "other" => 1 } },
+    { "name" => "stale_1", "key" => { "stale" => 1 } },
+  ].freeze
+
+  def test_index_conflicting_by_generated_name_is_not_an_orphan
+    with_stubbed_indexes(CONFLICT_BY_NAME_INDEXES) do
+      p = Parse::Schema::IndexMigrator.new(MgTag).plan["MgTag"]
+      assert_equal ["label_1"], p[:conflicts].map { |c| c[:existing][:name] }
+      assert_empty p[:to_create]
+      assert_equal ["stale_1"], p[:orphans]
+    end
+  end
+
+  def test_apply_with_drop_leaves_a_conflicting_index_in_place
+    fake_mongo = Module.new
+    fake_mongo.define_singleton_method(:enabled?) { true }
+    fake_mongo.define_singleton_method(:indexes) { |_| CONFLICT_BY_NAME_INDEXES }
+    call_log = []
+    fake_mongo.define_singleton_method(:create_index) do |coll, _keys, **_kwargs|
+      call_log << [:create, coll]
+      :created
+    end
+    fake_mongo.define_singleton_method(:drop_index) do |coll, name, **_kwargs|
+      call_log << [:drop, coll, name]
+      :dropped
+    end
+
+    saved = Parse.const_get(:MongoDB)
+    Parse.send(:remove_const, :MongoDB)
+    Parse.const_set(:MongoDB, fake_mongo)
+    begin
+      result = Parse::Schema::IndexMigrator.new(MgTag).apply_for!("MgTag", drop: true)
+      assert_equal [[:drop, "MgTag", "stale_1"]], call_log
+      assert_equal ["stale_1"], result[:dropped]
+      assert_equal 1, result[:conflicts].size
+    ensure
+      Parse.send(:remove_const, :MongoDB)
+      Parse.const_set(:MongoDB, saved)
+    end
+  end
+
   def test_plan_reports_capacity_math
     with_stubbed_indexes([{ "name" => "_id_", "key" => { "_id" => 1 } }]) do
       p = Parse::Schema::IndexMigrator.new(MgCar).plan["MgCar"]
