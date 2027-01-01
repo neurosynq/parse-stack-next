@@ -1112,12 +1112,21 @@ module Parse
     # @raise [Parse::Client::ResponseError] An unknown error occurred.
     # @return [User] Returns a successfully created Parse::User.
     def self.create(body, **opts)
-      # Consume and clear the SDK-internal trust marker before validation
-      # or wire transit. This prevents trusted-authdata flag smuggling
-      # through callers that copy hashes from a request parameter.
-      trusted = body.is_a?(Hash) ? (body.delete(:__parse_stack_trusted_authdata) ||
-                                    body.delete("__parse_stack_trusted_authdata")) : false
-      assert_create_body_safe!(body) unless trusted
+      assert_create_body_safe!(body)
+      create_without_body_checks(body, **opts)
+    end
+
+    # @!visibility private
+    # Signup without the {.assert_create_body_safe!} refusal. Reachable only
+    # from inside the SDK ({.create} after validation, {.autologin_service}
+    # after validating the caller's fields), so nothing in a caller-supplied
+    # body can switch the refusal off.
+    def self.create_without_body_checks(body, **opts)
+      if body.is_a?(Hash)
+        # Retired trust marker: never honored, and never sent to the server.
+        body.delete(:__parse_stack_trusted_authdata)
+        body.delete("__parse_stack_trusted_authdata")
+      end
       strip_server_controlled_keys!(body)
       response = client.create_user(body, **opts)
       if response.success?
@@ -1141,6 +1150,7 @@ module Parse
       end
       raise Parse::Client::ResponseError, response
     end
+    private_class_method :create_without_body_checks
 
     # @!visibility private
     # Silently strips {SERVER_CONTROLLED_KEYS} from `body` in place. Used
@@ -1160,9 +1170,8 @@ module Parse
     # @!visibility private
     # Raises `ArgumentError` if `body` carries keys that would let an
     # attacker turn `Parse::User.create` into an account-takeover sink.
-    # Skipped when called through the SDK's federated-identity wrapper
-    # ({.autologin_service}), which deliberately supplies `authData` and
-    # is responsible for its provenance.
+    # {.autologin_service} runs this on the caller's fields before adding
+    # the `authData` it builds from its own arguments.
     def self.assert_create_body_safe!(body)
       return unless body.is_a?(Hash)
       unsafe = body.each_key.select do |k|
@@ -1190,15 +1199,11 @@ module Parse
     # @return [User] a logged in user, or nil.
     # @see User.create
     def self.autologin_service(service_name, auth_data, body: {})
-      # Trust-mark this call so {.assert_create_body_safe!} permits the
-      # `authData` that we are explicitly responsible for here. The
-      # marker is consumed inside {.create} before forwarding to the
-      # server.
-      body = body.merge({
-        authData: { service_name => auth_data },
-        __parse_stack_trusted_authdata: true,
-      })
-      self.create(body)
+      # The caller's fields get the same refusal as {.create}; only the
+      # `authData` built here from the explicit arguments is exempt.
+      assert_create_body_safe!(body)
+      body = body.merge({ authData: { service_name => auth_data } })
+      create_without_body_checks(body)
     end
 
     # Create and log in a new anonymous user via the

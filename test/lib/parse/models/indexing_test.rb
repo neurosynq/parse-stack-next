@@ -355,6 +355,36 @@ class IndexMigratorTest < Minitest::Test
     assert_equal %w[name_1 reqId_1 ttl], names.call(ours)
   end
 
+  class MgMember < Parse::Object
+    parse_class "MgMember"
+    property :email, :string
+    mongo_index :email, unique: true
+  end
+
+  def test_declared_index_matching_a_parse_managed_index_is_in_sync
+    with_stubbed_indexes([
+      { "name" => "_id_", "key" => { "_id" => 1 } },
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_empty p[:to_create]
+      assert_equal 1, p[:in_sync].size
+      assert_empty p[:conflicts]
+      assert_empty p[:orphans]
+      assert_includes p[:parse_managed], "email_1"
+    end
+  end
+
+  def test_declared_index_conflicting_with_a_parse_managed_index_is_a_conflict
+    with_stubbed_indexes([
+      { "name" => "email_1", "key" => { "email" => 1 } },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_empty p[:to_create]
+      assert_equal 1, p[:conflicts].size
+    end
+  end
+
   def test_plan_reports_capacity_math
     with_stubbed_indexes([{ "name" => "_id_", "key" => { "_id" => 1 } }]) do
       p = Parse::Schema::IndexMigrator.new(MgCar).plan["MgCar"]

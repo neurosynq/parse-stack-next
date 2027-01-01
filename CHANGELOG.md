@@ -43,7 +43,19 @@ creates on its own classes, refuses dot-notation `authData` keys in
   refused. Parse Server 9.12.0 accepts such a key at sign-up without
   validating the auth data (GHSA-pwmg-p9cj-33j5); the server fix is in
   9.13.0-alpha.12 and is not yet in a stable release.
-  `Parse::User.autologin_service` is unaffected.
+- **FIXED**: `Parse::User.create` skipped that refusal when the body contained
+  a truthy `__parse_stack_trusted_authdata` key, the marker
+  `Parse::User.autologin_service` used internally. A body built from request
+  parameters could include the key and pass `authData` through. The marker is
+  no longer honored: `autologin_service` validates the caller's `body:` fields
+  and then signs up through a private method, and the key is removed from any
+  body before it is sent.
+- **FIXED**: `Parse::Schema::IndexMigrator` queued a declared index for
+  creation when the matching existing index was classified as Parse-managed,
+  for example a model declaring a unique `email` index, or a `_Role` model
+  declaring `name`. Declarations are now compared against every existing
+  index, so these are reported as in sync, or as a conflict when the options
+  differ.
 - **CHANGED**: The test stack and documentation name Parse Server 9.12.0 as the
   pinned release.
 
@@ -66,6 +78,9 @@ creates on its own classes, refuses dot-notation `authData` keys in
 - `Parse::User.create` now raises `ArgumentError` for a body with a key whose
   first dot-separated segment is `authData`, `auth_data`, `objectId` or `id`,
   or that starts with `_auth_data`.
+- `Parse::User.autologin_service` now raises the same `ArgumentError` when its
+  `body:` argument contains one of those keys. The `authData` it builds from
+  its own arguments is unaffected.
 - `parse:mongo:indexes:plan` lists the newly recognized server indexes under
   `parse_managed` and no longer under `orphans`.
 

@@ -769,19 +769,59 @@ class SecurityHardeningTest < Minitest::Test
     Parse::User.assert_create_body_safe!(body)
   end
 
-  def test_autologin_service_marker_consumed_before_validation
-    # autologin_service plants the trust marker and create() consumes it.
-    # The .create call would call client.create_user which we can't mock
-    # easily here, but assert_create_body_safe! must not raise when the
-    # marker is present alongside authData.
-    body = { authData: { facebook: { id: "x" } },
-             __parse_stack_trusted_authdata: true }
-    # The marker survives assert_create_body_safe! call sequence in .create,
-    # which deletes it first. Simulate that:
-    body.delete(:__parse_stack_trusted_authdata)
-    # Marker has been consumed — now authData would normally raise. So we
-    # confirm both halves: marker presence permits, absence refuses.
-    assert_raises(ArgumentError) { Parse::User.assert_create_body_safe!(body) }
+  class CapturingUserClient
+    attr_reader :bodies
+
+    def initialize
+      @bodies = []
+    end
+
+    def create_user(body, **_opts)
+      @bodies << body.dup
+      Parse::Response.new("objectId" => "u1", "sessionToken" => "r:abc")
+    end
+  end
+
+  def test_user_create_ignores_forged_trust_marker
+    fake = CapturingUserClient.new
+    Parse::User.stub(:client, fake) do
+      [:__parse_stack_trusted_authdata, "__parse_stack_trusted_authdata"].each do |marker|
+        body = { username: "alice", password: "p",
+                 "authData.facebook" => { id: "victim" }, marker => true }
+        assert_raises(ArgumentError) { Parse::User.create(body) }
+        body = { username: "alice", password: "p",
+                 authData: { facebook: { id: "victim" } }, marker => true }
+        assert_raises(ArgumentError) { Parse::User.create(body) }
+      end
+    end
+    assert_empty fake.bodies
+  end
+
+  def test_user_create_never_sends_trust_marker
+    fake = CapturingUserClient.new
+    Parse::User.stub(:client, fake) do
+      Parse::User.create({ username: "alice", password: "p",
+                           "__parse_stack_trusted_authdata" => true })
+    end
+    sent = fake.bodies.first
+    refute sent.keys.any? { |k| k.to_s == "__parse_stack_trusted_authdata" }
+  end
+
+  def test_autologin_service_sends_its_authdata_and_refuses_caller_authdata
+    fake = CapturingUserClient.new
+    Parse::User.stub(:client, fake) do
+      Parse::User.autologin_service(:facebook, { id: "x" }, body: { username: "alice" })
+      assert_raises(ArgumentError) do
+        Parse::User.autologin_service(:facebook, { id: "x" },
+                                      body: { "authData.twitter" => { id: "victim" } })
+      end
+    end
+    assert_equal 1, fake.bodies.size
+    assert_equal({ facebook: { id: "x" } }, fake.bodies.first[:authData])
+  end
+
+  def test_create_without_body_checks_is_private
+    assert_raises(NoMethodError) { Parse::User.create_without_body_checks({}) }
   end
 
   # ─── REST path injection in objects/aggregate API ──────────────────────

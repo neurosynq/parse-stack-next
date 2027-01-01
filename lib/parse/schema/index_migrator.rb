@@ -119,7 +119,11 @@ module Parse
         existing = fetch_existing_indexes(collection)
         declared = declarations_for(collection)
         managed, ours = partition_parse_managed(existing, collection)
-        to_create, in_sync, conflicts = diff_declarations(declared, ours)
+        # Declarations are matched against every existing index, including
+        # the Parse-managed ones, so a model that declares an index the
+        # server already owns is reported in sync and not queued for
+        # creation. `ours` only limits which indexes can be orphans.
+        to_create, in_sync, conflicts = diff_declarations(declared, existing)
         declared_names = declared.map { |d| d[:options][:name] }.compact.to_set
         declared_sigs = declared.map { |d| key_sig(d[:keys]) }.to_set
         orphans = ours.reject do |idx|
@@ -246,7 +250,7 @@ module Parse
         [managed, ours]
       end
 
-      def diff_declarations(declared, existing_ours)
+      def diff_declarations(declared, existing)
         to_create = []
         in_sync = []
         conflicts = []
@@ -259,9 +263,9 @@ module Parse
           # the operator's authoritative target. Otherwise match by key
           # signature alone.
           target = if named
-              existing_ours.find { |i| (i["name"] || i[:name]) == named }
+              existing.find { |i| (i["name"] || i[:name]) == named }
             end
-          target ||= existing_ours.find { |i| key_sig(i["key"] || i[:key]) == decl_sig }
+          target ||= existing.find { |i| key_sig(i["key"] || i[:key]) == decl_sig }
 
           if target.nil?
             to_create << decl
