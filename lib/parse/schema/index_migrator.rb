@@ -32,7 +32,7 @@ module Parse
       # in `parse_managed:` for transparency.
       #
       # **Coverage is not forward-compatible.** This list reflects the
-      # indexes Parse Server auto-creates as of Parse Server 7.x. Any
+      # indexes Parse Server auto-creates as of Parse Server 9.12. Any
       # future Parse Server release that adds a new managed index will
       # cause that index to be classified as an orphan and be eligible
       # for drop under `DROP=true`. Operators upgrading Parse Server
@@ -51,11 +51,22 @@ module Parse
         /\Aemail_1\z/,
         /\Ausername_1\z/,
         /\A_session_token_/,
-        /\A_email_verify_token_/,
-        /\A_perishable_token_/,
+        # Parse Server names these two exactly `_email_verify_token` and
+        # `_perishable_token`; the suffixed form covers older variants.
+        /\A_email_verify_token(_|\z)/,
+        /\A_perishable_token(_|\z)/,
         /\A_account_lockout_/,
         /\Acase_insensitive_/,
+        # Unique sparse index per auth provider on `_User`.
+        /\A_auth_data_.+_id\z/,
       ].freeze
+
+      # Parse-Server-owned indexes whose names are too generic to match on
+      # every collection. Each list applies only to the named collection.
+      PARSE_MANAGED_INDEX_PATTERNS_BY_COLLECTION = {
+        "_Role" => [/\Aname_1\z/].freeze,
+        "_Idempotency" => [/\AreqId_1\z/, /\Attl\z/].freeze,
+      }.freeze
 
       attr_reader :model_class
 
@@ -107,13 +118,22 @@ module Parse
       def plan_for(collection)
         existing = fetch_existing_indexes(collection)
         declared = declarations_for(collection)
-        managed, ours = partition_parse_managed(existing)
-        to_create, in_sync, conflicts = diff_declarations(declared, ours)
+        managed, ours = partition_parse_managed(existing, collection)
+        # Declarations are matched against every existing index, including
+        # the Parse-managed ones, so a model that declares an index the
+        # server already owns is reported in sync and not queued for
+        # creation. `ours` only limits which indexes can be orphans.
+        to_create, in_sync, conflicts = diff_declarations(declared, existing)
         declared_names = declared.map { |d| d[:options][:name] }.compact.to_set
         declared_sigs = declared.map { |d| key_sig(d[:keys]) }.to_set
+        # An index reported as a conflict is left for the operator to
+        # resolve, so it is never an orphan, including one that conflicts
+        # only by holding a declaration's generated name.
+        conflict_names = conflicts.map { |c| c[:existing][:name] }.compact.to_set
         orphans = ours.reject do |idx|
           declared_sigs.include?(key_sig(idx["key"] || idx[:key])) ||
-            declared_names.include?(idx["name"] || idx[:name])
+            declared_names.include?(idx["name"] || idx[:name]) ||
+            conflict_names.include?(idx["name"] || idx[:name])
         end
 
         max = Parse::Core::Indexing::MAX_INDEXES_PER_COLLECTION
@@ -225,15 +245,32 @@ module Parse
         Parse::MongoDB.indexes(collection)
       end
 
-      def partition_parse_managed(existing)
+      def partition_parse_managed(existing, collection = nil)
+        scoped = PARSE_MANAGED_INDEX_PATTERNS_BY_COLLECTION.fetch(collection.to_s, [])
+        patterns = PARSE_MANAGED_INDEX_PATTERNS + scoped
         managed, ours = existing.partition do |idx|
           name = idx["name"] || idx[:name]
-          PARSE_MANAGED_INDEX_PATTERNS.any? { |re| re.match?(name.to_s) }
+          patterns.any? { |re| re.match?(name.to_s) } || server_created_special_index?(idx)
         end
         [managed, ours]
       end
 
-      def diff_declarations(declared, existing_ours)
+      # Geo and text indexes Parse Server creates on demand for a field:
+      # `<field>_2d` when a geo query finds no index, `<field>_2dsphere` for
+      # a Polygon field, and `<field>_text` for a `$text` query. They are
+      # recognized by the server's name together with the matching key type,
+      # so a differently named index of the same type stays ours.
+      def server_created_special_index?(idx)
+        name = (idx["name"] || idx[:name]).to_s
+        key = idx["key"] || idx[:key] || {}
+        pairs = key.map { |k, v| [k.to_s, v.to_s] }
+        return true if name.end_with?("_text") && pairs.include?(["_fts", "text"])
+        return false unless pairs.size == 1
+        field, type = pairs.first
+        %w[2d 2dsphere].include?(type) && name == "#{field}_#{type}"
+      end
+
+      def diff_declarations(declared, existing)
         to_create = []
         in_sync = []
         conflicts = []
@@ -243,12 +280,37 @@ module Parse
           named = decl[:options][:name]
 
           # Prefer a name match when the declaration named one — that's
-          # the operator's authoritative target. Otherwise match by key
-          # signature alone.
+          # the operator's authoritative target, and an index name is
+          # unique, so a named index with other keys is a conflict.
+          # Otherwise match by key signature, preferring an index whose
+          # options also match over the first one with the same keys.
           target = if named
-              existing_ours.find { |i| (i["name"] || i[:name]) == named }
+              existing.find { |i| (i["name"] || i[:name]) == named }
             end
-          target ||= existing_ours.find { |i| key_sig(i["key"] || i[:key]) == decl_sig }
+          if target
+            same_keys = key_sig(target["key"] || target[:key]) == decl_sig
+            unless same_keys && !collated?(target)
+              conflicts << { declared: decl, existing: serialize_existing(target) }
+              next
+            end
+          else
+            candidates = existing.select do |i|
+              key_sig(i["key"] || i[:key]) == decl_sig && !collated?(i)
+            end
+            target = candidates.find { |i| options_match?(decl, i) } || candidates.first
+            # No usable index with these keys, but another index (a collated
+            # one, or one with other keys) may already hold the name MongoDB
+            # would generate. Creating the declaration would then fail, so
+            # report it as a conflict.
+            if target.nil?
+              wanted = named || default_index_name(decl[:keys])
+              holder = existing.find { |i| (i["name"] || i[:name]) == wanted }
+              if holder
+                conflicts << { declared: decl, existing: serialize_existing(holder) }
+                next
+              end
+            end
+          end
 
           if target.nil?
             to_create << decl
@@ -264,7 +326,14 @@ module Parse
 
       def key_sig(keys)
         return [] if keys.nil?
-        keys.map { |k, v| [k.to_s, v] }
+        # Directions are normalized to Integer: an index created from a shell
+        # can store 1.0, and the orphan check compares signatures with `eql?`.
+        keys.map { |k, v| [k.to_s, v.is_a?(Numeric) ? v.to_i : v] }
+      end
+
+      # The name MongoDB generates for an index created without one.
+      def default_index_name(keys)
+        key_sig(keys).map { |k, v| "#{k}_#{v}" }.join("_")
       end
 
       def options_match?(decl, idx)
@@ -273,18 +342,33 @@ module Parse
         return false if (opt[:sparse] == true) != (idx["sparse"] == true)
         ex_partial = idx["partialFilterExpression"]
         return false if (opt[:partial_filter] || nil) != (ex_partial || nil)
-        return false if opt[:expire_after] && idx["expireAfterSeconds"] != opt[:expire_after]
+        # Compared in both directions: a declaration without a TTL does not
+        # match an existing TTL index.
+        return false if opt[:expire_after]&.to_f != idx["expireAfterSeconds"]&.to_f
         true
       end
 
+      # Declarations have no collation option, so they describe indexes with
+      # the simple collation. An existing index with its own collation (for
+      # example Parse Server's case-insensitive username and email indexes)
+      # does not serve simple-collation queries and never satisfies one.
+      def collated?(idx)
+        collation = idx["collation"] || idx[:collation]
+        return false if collation.nil? || collation.empty?
+        (collation["locale"] || collation[:locale]).to_s != "simple"
+      end
+
       def serialize_existing(idx)
-        {
+        out = {
           name: idx["name"] || idx[:name],
           key: idx["key"] || idx[:key],
           unique: idx["unique"] == true,
           sparse: idx["sparse"] == true,
           partial_filter: idx["partialFilterExpression"],
         }
+        out[:expire_after] = idx["expireAfterSeconds"] unless idx["expireAfterSeconds"].nil?
+        out[:collation] = idx["collation"] unless idx["collation"].nil?
+        out
       end
     end
   end

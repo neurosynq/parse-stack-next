@@ -102,7 +102,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full 5.1 entry, including breaking ch
 - **MCP transport hardening** — Streamable HTTP `Mcp-Session-Id` header (renamed from `X-MCP-Session-Id`, **breaking**), `MCP-Protocol-Version` validation, `DELETE /` session termination, structured-content (`outputSchema`) on built-in tools, optional `health_path:` liveness probe
 - **`Parse::GraphQL::TypeGenerator`** — generate `graphql-ruby` types directly from your `Parse::Object` subclasses (no Parse Server round-trip), with `:vector` columns surfaced as `[Float]` and association registries (`has_one_associations`, `has_many_associations`) populated at DSL time
 - **LiveQuery promoted to stable** — the experimental warning is removed; `Parse.live_query_enabled = true` is retained as a network-egress safety toggle, not a stability gate
-- **Server-version deprecation warning**: a one-shot warning when connecting to a Parse Server older than the configured threshold (default `7.0.0`, override with `PARSE_DEPRECATED_SERVER_VERSION_BELOW`); silence with `Parse.suppress_server_version_warning = true`. The **supported baseline is Parse Server 9.x** (the SDK is developed and tested against a pinned `parse-server:9.10.7`); the default warning threshold is intentionally conservative so older deployments only get an advisory, not a hard break.
+- **Server-version deprecation warning**: a one-shot warning when connecting to a Parse Server older than the configured threshold (default `7.0.0`, override with `PARSE_DEPRECATED_SERVER_VERSION_BELOW`); silence with `Parse.suppress_server_version_warning = true`. The **supported baseline is Parse Server 9.x** (the SDK is developed and tested against a pinned `parse-server:9.12.0`); the default warning threshold is intentionally conservative so older deployments only get an advisory, not a hard break.
 - **`mongo_relation_index :field, dedup: true`** — register a compound `{owningId, relatedId}` UNIQUE on relation join collections to prevent duplicate-pair subscriptions without breaking `has_many` semantics
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full 5.0 entry, including security-hardening notes and Ruby 3.x cleanup.
@@ -286,7 +286,7 @@ Runnable, self-contained scripts live in [`examples/`](examples/) — see
 
 ## Release History
 
-**Current version: 5.8.4** | **Ruby 3.2+ required** (3.3.13, 3.4.12, or 4.0.9 or later recommended for their regular-expression compiler fixes)
+**Current version: 5.8.7** | **Ruby 3.2+ required**, tested through Ruby 4.1 (3.3.13, 3.4.12, or 4.0.9 or later recommended for their regular-expression compiler fixes)
 
 The 5.0 highlights (vector search / RAG, pooled Redis cache, AS::N instrumentation, MCP transport hardening, GraphQL type generation) are summarized in the [What's new in 5.0](#whats-new-in-50) section above. Earlier releases are recorded below.
 
@@ -1821,17 +1821,16 @@ fb_auth[:expiration_date] = "2025-02-21T23:49:36.353Z"
 user = Parse::User.autologin_service(:facebook, fb_auth)
 ```
 
-You may also combine both approaches of signing up a new user with a third-party service and set additional custom fields. For this, use the method `Parse::User.create`.
+You may also combine both approaches of signing up a new user with a third-party service and set additional custom fields. For this, pass the fields as `body:`. `Parse::User.create` refuses an `authData` key, so the auth data always goes through `autologin_service`.
 
 ```ruby
 # or to signup a user with additional data, but linked to Facebook
 data = {
   username: "johnsmith",
   name: "John",
-  email: "user@example.com",
-  authData: { facebook: fb_auth }
+  email: "user@example.com"
 }
-user = Parse::User.create data
+user = Parse::User.autologin_service(:facebook, fb_auth, body: data)
 ```
 
 #### Login and Sessions
@@ -3146,7 +3145,8 @@ end
 
 ### Transaction Features
 - **Atomic operations**: All operations succeed or all fail with rollback
-- **Automatic retries**: Conflicts (error 251) are automatically retried with configurable limits
+- **Automatic retries**: Conflicts (error 251), which Parse Server reports only after rolling back, are resubmitted until the transaction has been attempted `retries:` times (5 by default)
+- **Opt-in retry on HTTP 500**: A bare HTTP 500 is not retried unless `retry_server_errors: true` is passed. Parse Server answers both an aborted transaction and a failed commit this way, and a commit can fail after it was applied, so a resend can apply the transaction twice. Enable it only for writes that are safe to repeat
 - **Mixed operations**: Support create, update, and delete operations in single transaction
 - **Error handling**: Comprehensive error handling with meaningful exception messages
 - **Object ID assignment**: New objects automatically receive their `objectId`, `createdAt`, and `updatedAt` from the server response after successful transaction
@@ -3165,9 +3165,13 @@ begin
   end
 rescue Parse::Error => e
   puts "Transaction failed: #{e.message}"
-  # Handle failure (all changes rolled back)
+  # A conflict (error 251) means the changes were rolled back. After a bare
+  # HTTP 500 the outcome is unknown: check the stored records before
+  # submitting the transaction again.
 end
 ```
+
+Parse Server 9.12.0 runs a transaction's operations concurrently on one MongoDB session, and MongoDB intermittently rejects one of them, which the server returns as an HTTP 500. The server fix is [parse-community/parse-server#10973](https://github.com/parse-community/parse-server/pull/10973), released in 9.12.1-alpha.2 and not yet in a stable release.
 
 ### Transaction Object Updates
 

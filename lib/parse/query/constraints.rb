@@ -869,7 +869,9 @@ module Parse
         unless value.is_a?(String) && value.strip.present?
           raise ArgumentError, "#{self.class}: value must be of string type representing a Parse object id."
         end
-        value.strip!
+        # Non-mutating: Symbol#to_s returns a frozen string on Ruby 4.1, and
+        # a caller's String should not be modified in place.
+        value = value.strip
         return { @operation.operand => klass.pointer(value) }
       end
     end

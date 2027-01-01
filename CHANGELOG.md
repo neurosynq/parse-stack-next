@@ -1,5 +1,141 @@
 ## parse-stack-next Changelog
 
+### 5.8.7
+
+A compatibility release for Ruby 4.1 and Parse Server 9.12. It fixes two
+defects that appear on Ruby 4.1, recognizes more of the indexes Parse Server
+creates on its own classes, refuses dot-notation `authData` keys in
+`Parse::User.create`, and refreshes locked dependencies, including the `debug`,
+`bson` and `rdoc` security releases.
+
+#### Ruby 4.1
+
+- **FIXED**: An `:id` constraint given a Symbol raised `FrozenError` on Ruby
+  4.1, where `Symbol#to_s` returns a frozen string. The constraint no longer
+  modifies its value in place, so a String passed by the caller is also left
+  unchanged.
+- **FIXED**: `Parse::Model.find_class` could return a class left behind by
+  `remove_const` when two classes shared a Parse class name. The check for
+  the class a constant currently names looked constants up under
+  `Parse::Object` and not under `::Object`, so it returned false for every
+  top-level model, and the result then depended on the order of
+  `Class#subclasses`, which differs between Ruby 4.0 and 4.1. This affects code
+  reloading, where a model class is redefined.
+- **CHANGED**: The block wrapper used by field-alias scoping forwards keyword
+  arguments explicitly and no longer calls `Proc#ruby2_keywords`, which is
+  deprecated as of Ruby 4.1.
+- **CHANGED**: CI runs the unit suite on Ruby 4.1 in addition to 3.2, 3.3, 3.4
+  and 4.0. The required Ruby version is unchanged at 3.2 or later.
+
+#### Parse Server 9.12
+
+- **FIXED**: `Parse::Schema::IndexMigrator` reported several indexes that
+  Parse Server creates on its own classes as orphans, which made them
+  candidates for removal under `DROP=true`. The `_email_verify_token` and
+  `_perishable_token` indexes, the per-provider `_auth_data_<provider>_id`
+  indexes, the `name_1` index on `_Role`, and the `reqId_1` and `ttl` indexes
+  on `_Idempotency` are now classified as Parse-managed. The `_Role` and
+  `_Idempotency` names are matched on those collections only.
+- **FIXED**: `Parse::User.create` refused `authData`, `auth_data`, `objectId`
+  and `id` only as exact keys, so a dot-notation key such as
+  `"authData.facebook"` was sent to the server. Keys are now compared on the
+  segment before the first dot, and `_auth_data_<provider>` column names are
+  refused. Parse Server 9.12.0 accepts such a key at sign-up without
+  validating the auth data (GHSA-pwmg-p9cj-33j5); the server fix is in
+  9.13.0-alpha.12 and is not yet in a stable release.
+- **FIXED**: `Parse::User.create` skipped that refusal when the body contained
+  a truthy `__parse_stack_trusted_authdata` key, the marker
+  `Parse::User.autologin_service` used internally. A body built from request
+  parameters could include the key and pass `authData` through. The marker is
+  no longer honored: `autologin_service` validates the caller's `body:` fields
+  and then signs up through a private method, and the key is removed from any
+  body before it is sent.
+- **FIXED**: `Parse::Schema::IndexMigrator` queued a declared index for
+  creation when the matching existing index was classified as Parse-managed,
+  for example a model declaring a unique `email` index, or a `_Role` model
+  declaring `name`. Declarations are now compared against every existing
+  index, so these are reported as in sync, or as a conflict when the options
+  differ.
+- **FIXED**: Index matching in `IndexMigrator` is stricter, so a declaration
+  is not reported in sync with an index that does not satisfy it. A
+  declaration without `expire_after` conflicts with an existing TTL index. A
+  declaration that names an existing index with different keys is a conflict.
+  An existing index with a non-simple collation, such as the server's
+  case-insensitive username and email indexes, never satisfies a declaration.
+  When several existing indexes have the declared keys, one with matching
+  options is preferred over the first found. Conflict reports include the
+  existing index's TTL and collation. `Parse::MongoDB.create_index` applies
+  the same collation rule, so plan and apply agree.
+- **FIXED**: `IndexMigrator` could list an index as both in sync and an
+  orphan when its key direction was stored as `1.0`, which made it a candidate
+  for removal under `DROP=true`. Key directions are now normalized before
+  comparison.
+- **FIXED**: `Parse::User.create` sent a non-Hash body, such as a raw JSON
+  String, without inspecting it. It now raises `ArgumentError` for a body that
+  is not a Hash, as does `Parse::User.autologin_service` for its `body:`
+  argument, which previously failed with `NoMethodError`.
+- **FIXED**: `IndexMigrator` reported the geo and text indexes Parse Server
+  creates on demand (`<field>_2d`, `<field>_2dsphere` and `<field>_text`) as
+  orphans, which made them candidates for removal under `DROP=true`. An index
+  with one of those names and the matching key type is now classified as
+  Parse-managed. A `mongo_geo_index` declaration still matches its
+  `<field>_2dsphere` index and is reported in sync.
+- **FIXED**: The server-controlled keys stripped from a sign-up body
+  (`emailVerified` and the internal `_User` columns) were matched as exact
+  keys. They are now matched on the segment before the first dot.
+- **FIXED**: `Parse::MongoDB.create_index` compared an existing index to the
+  requested one without regard to field order or to an existing TTL, so it
+  could report a compound index with its fields in another order, or a TTL
+  index, as already present. Keys are now compared in order and the TTL in
+  both directions, consistent with the planner.
+- **FIXED**: `IndexMigrator` queued a declaration for creation when another
+  index, such as a collated one, already held the name MongoDB would generate
+  for it. That is now reported as a conflict, and an index reported as a
+  conflict is never also listed as an orphan.
+- **FIXED**: A webhook request with an empty body raised `FrozenError` while
+  the body was read.
+- **FIXED**: The README federated sign-up example passed `authData` to
+  `Parse::User.create`, which is refused. It now uses
+  `Parse::User.autologin_service` with `body:`.
+- **CHANGED**: `README.md` and `docs/TEST_SERVER.md` name Parse Server 9.12.0
+  as the pinned release, matching the test stack pin that moved in 5.8.6.
+- **CHANGED**: The README transaction section no longer states that every
+  failed transaction was rolled back. It now separates conflicts (error 251,
+  rolled back and retried automatically) from a bare HTTP 500 (outcome
+  unknown, retried only with `retry_server_errors: true`), and names the
+  Parse Server 9.12.0 transaction defect fixed upstream in
+  parse-community/parse-server#10973. No runtime behavior changed.
+
+#### Dependency updates
+
+- **CHANGED**: `debug` 1.11.1 → 1.13.3, the fix for GHSA-wg5r-4h8f-3w25
+  (remote `rdbg` cookie bypass) and GHSA-7r39-x8rp-x2hf. `debug` is a
+  development dependency of this repository and is not installed with the gem.
+- **CHANGED**: `bson` 5.2.0 → 5.2.1 for GHSA-h8vq-fpqm-595x (`ExtJSON.parse`
+  DBPointer handling) and `rdoc` 8.1.0 → 8.2.0 for GHSA-f2h7-gh53-jh39 and
+  GHSA-r7hm-9qmr-qfh4. The SDK does not call `ExtJSON.parse`.
+- **CHANGED**: Bumped locked dependencies to their latest compatible releases:
+  `bigdecimal` 4.1.3 → 4.1.4, `csv` 3.3.7 → 3.4.0, `drb` 2.2.3 → 2.3.2,
+  `faraday` 2.16.0 → 2.17.0, `graphql` 2.6.16 → 2.6.17, `json` 3.1.0 → 3.3.2,
+  `net-http` 0.10.0 → 0.11.1, `parallel` 2.3.0 → 2.3.1, and `uri` 1.1.2 →
+  1.1.4. The gemspec requirements are unchanged.
+
+#### Behavior Notes
+
+- `Parse::User.create` now raises `ArgumentError` for a body with a key whose
+  first dot-separated segment is `authData`, `auth_data`, `objectId` or `id`,
+  or that starts with `_auth_data`.
+- `Parse::User.create` and `Parse::User.autologin_service` raise
+  `ArgumentError` for a body that is not a Hash.
+- `Parse::User.autologin_service` now raises the same `ArgumentError` when its
+  `body:` argument contains one of those keys. The `authData` it builds from
+  its own arguments is unaffected.
+- `parse:mongo:indexes:plan` can now report a conflict where it reported
+  `in_sync` for a declared non-TTL index over an existing TTL index, and for a
+  named declaration whose existing index has different keys.
+- `parse:mongo:indexes:plan` lists the newly recognized server indexes under
+  `parse_managed` and no longer under `orphans`.
+
 ### 5.8.6
 
 An error-reporting release. Failed Parse Server queries and aggregations can
