@@ -3146,7 +3146,8 @@ end
 
 ### Transaction Features
 - **Atomic operations**: All operations succeed or all fail with rollback
-- **Automatic retries**: Conflicts (error 251) are automatically retried with configurable limits
+- **Automatic retries**: Conflicts (error 251), which Parse Server reports only after rolling back, are retried up to `retries:` times
+- **Opt-in retry on HTTP 500**: A bare HTTP 500 is not retried unless `retry_server_errors: true` is passed. Parse Server answers both an aborted transaction and a failed commit this way, and a commit can fail after it was applied, so a resend can apply the transaction twice. Enable it only for writes that are safe to repeat
 - **Mixed operations**: Support create, update, and delete operations in single transaction
 - **Error handling**: Comprehensive error handling with meaningful exception messages
 - **Object ID assignment**: New objects automatically receive their `objectId`, `createdAt`, and `updatedAt` from the server response after successful transaction
@@ -3165,9 +3166,13 @@ begin
   end
 rescue Parse::Error => e
   puts "Transaction failed: #{e.message}"
-  # Handle failure (all changes rolled back)
+  # A conflict (error 251) means the changes were rolled back. After a bare
+  # HTTP 500 the outcome is unknown: check the stored records before
+  # submitting the transaction again.
 end
 ```
+
+Parse Server 9.12.0 runs a transaction's operations concurrently on one MongoDB session, and MongoDB intermittently rejects one of them, which the server returns as an HTTP 500. The server fix is [parse-community/parse-server#10973](https://github.com/parse-community/parse-server/pull/10973), released in 9.12.1-alpha.2 and not yet in a stable release.
 
 ### Transaction Object Updates
 

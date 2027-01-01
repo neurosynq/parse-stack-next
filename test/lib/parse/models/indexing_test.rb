@@ -385,6 +385,62 @@ class IndexMigratorTest < Minitest::Test
     end
   end
 
+  class MgSession < Parse::Object
+    parse_class "MgSession"
+    property :expire, :date
+    property :phone, :string
+    mongo_index :expire, sparse: true
+    mongo_index :phone, unique: true, name: "email_1"
+  end
+
+  def test_declared_non_ttl_index_conflicts_with_existing_ttl_index
+    with_stubbed_indexes([
+      { "name" => "ttl", "key" => { "expire" => 1 }, "sparse" => true, "expireAfterSeconds" => 0 },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgSession).plan["MgSession"]
+      expire = p[:conflicts].find { |c| c[:declared][:keys].keys.map(&:to_s) == ["expire"] }
+      refute_nil expire
+      assert_equal 0, expire[:existing][:expire_after]
+      refute(p[:in_sync].any? { |d| d[:keys].keys.map(&:to_s) == ["expire"] })
+    end
+  end
+
+  def test_name_match_with_different_keys_is_a_conflict
+    with_stubbed_indexes([
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgSession).plan["MgSession"]
+      named = p[:conflicts].find { |c| c[:declared][:options][:name] == "email_1" }
+      refute_nil named
+      refute(p[:in_sync].any? { |d| d[:options][:name] == "email_1" })
+      refute(p[:to_create].any? { |d| d[:options][:name] == "email_1" })
+    end
+  end
+
+  def test_collated_index_does_not_satisfy_a_declaration
+    with_stubbed_indexes([
+      { "name" => "case_insensitive_email", "key" => { "email" => 1 }, "unique" => true,
+        "collation" => { "locale" => "en_US", "strength" => 2 } },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_equal 1, p[:to_create].size
+      assert_empty p[:in_sync]
+      assert_empty p[:conflicts]
+    end
+  end
+
+  def test_key_match_prefers_the_index_with_matching_options
+    with_stubbed_indexes([
+      { "name" => "email_1", "key" => { "email" => 1 }, "unique" => true, "sparse" => true },
+      { "name" => "email_dense", "key" => { "email" => 1 }, "unique" => true },
+    ]) do
+      p = Parse::Schema::IndexMigrator.new(MgMember).plan["MgMember"]
+      assert_equal 1, p[:in_sync].size
+      assert_empty p[:conflicts]
+      assert_empty p[:to_create]
+    end
+  end
+
   def test_plan_reports_capacity_math
     with_stubbed_indexes([{ "name" => "_id_", "key" => { "_id" => 1 } }]) do
       p = Parse::Schema::IndexMigrator.new(MgCar).plan["MgCar"]

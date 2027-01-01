@@ -260,12 +260,25 @@ module Parse
           named = decl[:options][:name]
 
           # Prefer a name match when the declaration named one — that's
-          # the operator's authoritative target. Otherwise match by key
-          # signature alone.
+          # the operator's authoritative target, and an index name is
+          # unique, so a named index with other keys is a conflict.
+          # Otherwise match by key signature, preferring an index whose
+          # options also match over the first one with the same keys.
           target = if named
               existing.find { |i| (i["name"] || i[:name]) == named }
             end
-          target ||= existing.find { |i| key_sig(i["key"] || i[:key]) == decl_sig }
+          if target
+            same_keys = key_sig(target["key"] || target[:key]) == decl_sig
+            unless same_keys && !collated?(target)
+              conflicts << { declared: decl, existing: serialize_existing(target) }
+              next
+            end
+          else
+            candidates = existing.select do |i|
+              key_sig(i["key"] || i[:key]) == decl_sig && !collated?(i)
+            end
+            target = candidates.find { |i| options_match?(decl, i) } || candidates.first
+          end
 
           if target.nil?
             to_create << decl
@@ -290,18 +303,33 @@ module Parse
         return false if (opt[:sparse] == true) != (idx["sparse"] == true)
         ex_partial = idx["partialFilterExpression"]
         return false if (opt[:partial_filter] || nil) != (ex_partial || nil)
-        return false if opt[:expire_after] && idx["expireAfterSeconds"] != opt[:expire_after]
+        # Compared in both directions: a declaration without a TTL does not
+        # match an existing TTL index.
+        return false if opt[:expire_after]&.to_f != idx["expireAfterSeconds"]&.to_f
         true
       end
 
+      # Declarations have no collation option, so they describe indexes with
+      # the simple collation. An existing index with its own collation (for
+      # example Parse Server's case-insensitive username and email indexes)
+      # does not serve simple-collation queries and never satisfies one.
+      def collated?(idx)
+        collation = idx["collation"] || idx[:collation]
+        return false if collation.nil? || collation.empty?
+        (collation["locale"] || collation[:locale]).to_s != "simple"
+      end
+
       def serialize_existing(idx)
-        {
+        out = {
           name: idx["name"] || idx[:name],
           key: idx["key"] || idx[:key],
           unique: idx["unique"] == true,
           sparse: idx["sparse"] == true,
           partial_filter: idx["partialFilterExpression"],
         }
+        out[:expire_after] = idx["expireAfterSeconds"] unless idx["expireAfterSeconds"].nil?
+        out[:collation] = idx["collation"] unless idx["collation"].nil?
+        out
       end
     end
   end

@@ -56,8 +56,23 @@ creates on its own classes, refuses dot-notation `authData` keys in
   declaring `name`. Declarations are now compared against every existing
   index, so these are reported as in sync, or as a conflict when the options
   differ.
+- **FIXED**: Index matching in `IndexMigrator` is stricter, so a declaration
+  is not reported in sync with an index that does not satisfy it. A
+  declaration without `expire_after` conflicts with an existing TTL index. A
+  declaration that names an existing index with different keys is a conflict.
+  An existing index with a non-simple collation, such as the server's
+  case-insensitive username and email indexes, never satisfies a declaration.
+  When several existing indexes have the declared keys, one with matching
+  options is preferred over the first found. Conflict reports include the
+  existing index's TTL and collation.
 - **CHANGED**: The test stack and documentation name Parse Server 9.12.0 as the
   pinned release.
+- **CHANGED**: The README transaction section no longer states that every
+  failed transaction was rolled back. It now separates conflicts (error 251,
+  rolled back and retried automatically) from a bare HTTP 500 (outcome
+  unknown, retried only with `retry_server_errors: true`), and names the
+  Parse Server 9.12.0 transaction defect fixed upstream in
+  parse-community/parse-server#10973. No runtime behavior changed.
 
 #### Dependency updates
 
@@ -81,6 +96,9 @@ creates on its own classes, refuses dot-notation `authData` keys in
 - `Parse::User.autologin_service` now raises the same `ArgumentError` when its
   `body:` argument contains one of those keys. The `authData` it builds from
   its own arguments is unaffected.
+- `parse:mongo:indexes:plan` can now report a conflict where it reported
+  `in_sync` for a declared non-TTL index over an existing TTL index, and for a
+  named declaration whose existing index has different keys.
 - `parse:mongo:indexes:plan` lists the newly recognized server indexes under
   `parse_managed` and no longer under `orphans`.
 
